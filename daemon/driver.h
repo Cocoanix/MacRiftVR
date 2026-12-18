@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -44,6 +45,53 @@ struct FrameInfo {
   // turns them by how far the head has turned since (has_orientation is false for a frame of quads alone)
   mvr_quat head_orientation{0, 0, 0, 1};
   bool has_orientation = false;
+  bool from_web = false;
+};
+
+struct HeadsetDisplay {
+  uint32_t width = 0;
+  uint32_t height = 0;
+  double hz = 0;
+};
+
+struct RoomSetup {
+  float eye_height = 1.6f;
+  float width = 0;
+  float depth = 0;
+};
+
+inline bool validRoomSetup(const RoomSetup &room) {
+  return room.eye_height >= 0.4f && room.eye_height <= 2.4f &&
+         ((room.width == 0 && room.depth == 0) ||
+          (room.width >= 0.5f && room.width <= 10 && room.depth >= 0.5f && room.depth <= 10));
+}
+
+struct CalibrationSensor {
+  mvr_tracking_reference reference{};
+  uint64_t frames = 0;
+  bool streaming = false;
+  bool sees_headset = false;
+};
+
+struct CalibrationStatus {
+  std::vector<CalibrationSensor> sensors;
+  bool position_tracked = false;
+  bool room_aligned = false;
+  bool grid = false;
+  float slider_ipd = 0;
+};
+
+enum class HomeLaunch { None, WebSample, VideoSample };
+
+struct DesktopViewSettings {
+  static constexpr int step = 25;
+  static constexpr int min_zoom = 100, max_zoom = 200;
+  static constexpr int min_size = 75, max_size = 150;
+  uint16_t zoom = 100;
+  uint8_t size = 100;
+  bool border = true;
+
+  bool operator==(const DesktopViewSettings &) const = default;
 };
 
 class Driver {
@@ -96,6 +144,16 @@ public:
   virtual bool displaysFrames() const { return false; }
   virtual void displayFrame(const FrameInfo &frame, CVPixelBufferRef composed) {}
 
+  virtual HeadsetDisplay headsetDisplay() const { return {}; }
+  virtual void endWebPresentation() {}
+  virtual void recenter() {}
+  virtual CalibrationStatus calibrationStatus() { return {}; }
+  virtual bool captureRoom(const RoomSetup &room) { return false; }
+  virtual bool setCalibrationGrid(bool enabled) { return false; }
+  virtual bool setHomeHands(bool enabled) { return false; }
+  virtual HomeLaunch takeHomeLaunch() { return HomeLaunch::None; }
+  virtual std::optional<DesktopViewSettings> desktopView() const { return std::nullopt; }
+
   // true for a driver that needs AppKit's main run loop (a window on the headset's display): metalvrd then runs the
   // server on a thread of its own and the main thread runs AppKit
   virtual bool needsMainRunLoop() const { return false; }
@@ -143,6 +201,7 @@ std::unique_ptr<Driver> makeAlvrDriver(const AlvrOptions &options);
 // lighthouse): an HTC Vive, Vive Pro, Vive Pro 2 or Valve Index, by its rotation; their base stations are not
 // used yet. Which headset it is comes from USB; one the driver cannot identify is not driven.
 struct RiftOptions {
+  bool cv1_only = false;
   bool lighthouse = false; // the Lighthouse family instead of the Rift family
   bool psvr2 = false;      // the PlayStation VR2 instead of the Rift family
   int pro2_mode = -1;      // a Vive Pro 2's mode to switch it to (0..5, docs/HEADSETS.md); -1 leaves it as it is
@@ -150,9 +209,13 @@ struct RiftOptions {
   uint32_t eye_width = 0;  // the per-eye render size applications are asked for; 0: the headset's (CV1 1344x1600)
   uint32_t eye_height = 0;
   float ipd = 0.0f;          // meters; 0: the headset's own lens separation
-  float head_height = 1.6f;  // meters above the floor, for a seated head that has no position tracking
+  RoomSetup room;           // eye height and optional play-area dimensions, in meters
   bool test_scene = false;   // between applications, the lens-check grid instead of the home
   bool passthrough = false;  // lighthouse: the home shows the room through the headset's cameras
+  std::string home_assets; // MacRiftVR menu and CV1 controller assets
+  bool home_light = false;
+  bool home_hands = false;
+  DesktopViewSettings desktop_view;
   std::string home_logo;     // the PNG shown in the home; empty: <metalvrd>/../share/metalvr/home-logo.png
 };
 std::unique_ptr<Driver> makeRiftDriver(const RiftOptions &options);

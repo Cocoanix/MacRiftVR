@@ -49,6 +49,15 @@ void mvr_rift_tracker_close(mvr_rift_tracker *tracker);
 int mvr_rift_tracker_sensor(mvr_rift_tracker *tracker, int index, char serial[32], float orientation[4],
                             float position[3]);
 
+typedef struct mvr_rift_sensor_health {
+	uint64_t frames;
+	int streaming;
+	int sees_headset;
+} mvr_rift_sensor_health;
+
+// Recent frames and accepted headset observations, keyed by the sensor serial.
+mvr_rift_sensor_health mvr_rift_tracker_sensor_health(const char *serial);
+
 // How the cameras' pictures line up with the exposures they are paired with, since the last call, as a line of
 // text; for the log.
 void mvr_rift_tracker_timing(char *out, int size);

@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "MacRiftVR",
+  "description": "Use your Oculus Rift with WebXR and video in your regular Chrome profile.",
+  "version": "0.1.0",
+  "minimum_chrome_version": "148",
+  "message_serialization": "structured_clone",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAr15VaFsRNMEDfyVXwm4xrVwuqYtLgi0Kh7gpUGgBB+vUgsqVnUuO3vHa0Nh57727m0LGe5V3qkqwECCbs1BSl+x5Q30IOAnbStZjIAwTaQWfsfcdka/C5mpRPUzrMrn3brgauun0H7QxgZ08qX/SkC3ogkWhiCmiW/zs717JekjqSLCuqLyYiPEfYYB1jyabANjIBTWkxmLBLDt9tVDsHE8sJypXChqRf5LjZ3M2oW3y5jBO5rHdtLPPbBt68olpAsmQPQg8SkkEiPEBod7XsXBT9A2fBCvNSNdKRgSS0+X80mLajsuhx3PlW3X8D/v+kjogMs+hfY6eQneCbnm4ZwIDAQAB",
+  "permissions": ["activeTab", "scripting"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "optional_host_permissions": ["https://*/*", "http://localhost/*"],
+  "icons": { "128": "rift-home-icon.png" },
+  "background": { "service_worker": "worker.js" },
+  "action": { "default_popup": "popup.html", "default_title": "MacRiftVR" }
+}

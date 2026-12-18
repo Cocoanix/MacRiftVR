@@ -1,0 +1,29 @@
+{
+  "name": "macriftvr",
+  "productName": "MacRiftVR",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Oculus Rift CV1 control center for Apple silicon",
+  "main": "app/main/index.cjs",
+  "scripts": {
+    "assets": "node app/build-assets.mjs",
+    "native": "sh scripts/build-macrift.sh",
+    "start": "npm run assets && electron .",
+    "package": "npm run native && npm run assets && node app/package.mjs",
+    "release": "npm run native -- --release && npm run assets && node app/package.mjs --release",
+    "test:web": "npm run assets && node tests/macrift-web.cjs"
+  },
+  "dependencies": {
+    "playwright-core": "1.65.2"
+  },
+  "devDependencies": {
+    "@electron/packager": "20.3.1",
+    "@expo-google-fonts/roboto": "0.4.3",
+    "@fontsource/roboto": "5.3.1",
+    "@material-symbols/svg-400": "0.50.0",
+    "@webxr-input-profiles/assets": "1.0.20",
+    "electron": "45.6.1",
+    "esbuild": "0.28.1",
+    "iwer": "2.9.2"
+  }
+}

@@ -38,6 +38,8 @@ if [ "$found" != "$openhmd_commit" ]; then
 fi
 echo "OpenHMD-rift: $openhmd_commit"
 
+[ "${1:-}" != --cv1 ] || exit 0
+
 # libsurvive and hidapi: commits, as above
 fetch_commit() { # directory, repository, commit
   if [ ! -d "$root/external/$1/.git" ]; then

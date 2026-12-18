@@ -17,6 +17,9 @@ option(METALVR_WITH_ALVR "Link ALVR's server_core for streaming to a headset" ${
 
 add_executable(metalvrd
   main.mm
+  macrift_web.mm
+  rift_home.mm
+  rift_desktop.mm
   server.mm
   compositor.mm
   encoder.mm
@@ -174,6 +177,7 @@ endif()
 target_include_directories(metalvrd PRIVATE "${CMAKE_SOURCE_DIR}/protocol" "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_options(metalvrd PRIVATE -fobjc-arc)
 target_link_libraries(metalvrd PRIVATE
+  "-framework Accelerate"
   "-framework Foundation"
   "-framework Metal"
   "-framework MetalFX"
@@ -182,6 +186,7 @@ target_link_libraries(metalvrd PRIVATE
   "-framework VideoToolbox"
   "-framework IOSurface"
   "-framework CoreGraphics"
+  "-framework CoreText"
   "-framework ImageIO"
   "-framework UniformTypeIdentifiers"
   "-framework AppKit"

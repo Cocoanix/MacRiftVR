@@ -3,3 +3,5 @@
 build-native-config.log
 .DS_Store
 /dist/
+/node_modules/
+/app/generated/

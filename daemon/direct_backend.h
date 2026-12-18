@@ -121,10 +121,15 @@ DirectModel riftCv1Model();
 // the PlayStation VR2 with its lens calibration (psvr2::lensCalibration)
 DirectModel psvr2Model(const std::array<float, 8> &calibration);
 
-// the lens-check grid for `model` with the head straight ahead, drawn as the headset is drawn, into a panel-sized
-// BGRA picture (driver_rift.mm): the lens models checked without a headset (metalvrd --panel-check)
-// With `passthrough`, the home instead, showing a stereo camera picture red on the left and blue on the right.
+struct HomePanelPreview {
+  std::string assets;
+  float yaw_degrees = 0;
+  bool light = false;
+  std::string view;
+};
+
+// Render the lens grid offscreen, or render the home with a stereo camera test image or a status panel preview.
 bool drawTestPanel(const DirectModel &model, uint32_t width, uint32_t height, std::vector<uint8_t> &bgra,
-                   bool passthrough = false);
+                   bool passthrough = false, const HomePanelPreview *preview = nullptr);
 
 } // namespace metalvr

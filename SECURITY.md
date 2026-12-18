@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-MetalVR has no releases yet. Security fixes go into `main`; build from the latest commit.
+Security fixes go into `main`. Use the latest MacRiftVR release or build from the latest commit on `main`.
 
 ## Reporting a vulnerability
 

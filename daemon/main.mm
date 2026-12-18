@@ -3,11 +3,14 @@
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
 
+#include <charconv>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <sys/socket.h>
 
 #import <CoreGraphics/CoreGraphics.h>
 #import <ImageIO/ImageIO.h>
@@ -24,6 +27,7 @@
 #include "headsets.h"
 #include "lighthouse_protocol.h"
 #include "lighthouse_tracking.h"
+#include "macrift_web.h"
 #include "server.h"
 
 namespace metalvr {
@@ -48,8 +52,8 @@ void usage() {
   std::fprintf(
       stderr,
       "usage: metalvrd [options]\n"
-      "  --driver sim|alvr|rift|lighthouse|psvr2\n"
-      "                           headset driver (default: alvr if built in, else sim). rift: an Oculus Rift CV1\n"
+      "  --driver cv1|sim|alvr|rift|lighthouse|psvr2\n"
+      "                           cv1: Oculus Rift CV1 only. rift: an Oculus Rift CV1\n"
       "                           or Rift S on this Mac's video output and USB (docs/RIFT.md); lighthouse: an HTC\n"
       "                           Vive, Vive Pro, Vive Pro 2 or Valve Index there; psvr2: a PlayStation VR2\n"
       "                           through Sony's PC adapter (docs/HEADSETS.md)\n"
@@ -67,11 +71,17 @@ void usage() {
       "                           encoding does (its shape from ALVR's settings); fewer pixels for the headset\n"
       "  --verbose                log per-swapchain and per-interval detail\n"
       "rift, lighthouse and psvr2:\n"
+      "  --room EYE WIDTH DEPTH   saved room dimensions in meters (CV1)\n"
       "  --ipd MM                 the distance between the eyes (default: the headset's lens separation)\n"
       "  --passthrough            lighthouse: the home shows the room through the headset's cameras\n"
       "  --refresh HZ             set the headset's display to this rate, if it has it (an Index: 80 to 144)\n"
       "  --pro2-mode N            lighthouse: switch a Vive Pro 2 to mode N first (0 2448x1224@90, 1 @120,\n"
       "                           2 3264x1632@90, 3 3680x1836@90; 4 and 5, 4896x2448, need DSC)\n"
+      "  --macrift-home-assets DIR  MacRiftVR home panel assets (CV1)\n"
+      "  --macrift-home-light       use the light appearance for the home panel\n"
+      "  --macrift-desktop-permission screen|control  request the selected macOS desktop permission\n"
+      "  --macrift-desktop-view ZOOM SIZE BORDER    saved Desktop percentages and frame (0 or 1)\n"
+      "  --macrift-home-hands       show virtual hands in MacRiftVR home\n"
       "  --test-scene             between applications, a grid for checking the lens correction instead of\n"
       "                           the home\n"
       "  --home-logo PATH         the logo the home shows (default: ../share/metalvr/home-logo.png beside\n"
@@ -95,8 +105,43 @@ void usage() {
       "  --upscale-check          scale smaller eyes up with MetalFX as an upscaling game's are, check them, and exit\n"
       "  --panel-check MODEL PNG  draw the lens-check grid for rift-cv1, rift-s, index, vive, vive-pro, vive-pro-2\n"
       "                           or psvr2 into PNG, check each eye's straight-ahead mark, and exit\n"
+      "  --macrift-home-check DIR PNG YAW [VIEW]  render the CV1 home or selected page\n"
       "  --software-encoder       encode on the CPU; for machines with no hardware encoder, not for a headset\n",
       MVR_DEFAULT_PORT, MVR_PORT_ENV);
+}
+
+bool writePanelPng(const std::string &png, uint32_t width, uint32_t height, std::vector<uint8_t> &bgra) {
+  CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+  CGContextRef context = CGBitmapContextCreate(bgra.data(), width, height, 8, width * 4, space,
+                                               static_cast<uint32_t>(kCGImageAlphaNoneSkipFirst) |
+                                                   static_cast<uint32_t>(kCGBitmapByteOrder32Little));
+  CGColorSpaceRelease(space);
+  if (!context)
+    return false;
+  CGImageRef image = CGBitmapContextCreateImage(context);
+  CGContextRelease(context);
+  if (!image)
+    return false;
+  CGImageDestinationRef out = CGImageDestinationCreateWithURL(
+      (__bridge CFURLRef)[NSURL fileURLWithPath:@(png.c_str())], CFSTR("public.png"), 1, nullptr);
+  bool wrote = false;
+  if (out) {
+    CGImageDestinationAddImage(out, image, nullptr);
+    wrote = CGImageDestinationFinalize(out);
+    CFRelease(out);
+  }
+  CGImageRelease(image);
+  return wrote;
+}
+
+int macRiftHomeCheck(const std::string &png, const HomePanelPreview &preview) {
+  std::vector<uint8_t> bgra;
+  if (!drawTestPanel(riftCv1Model(), 2160, 1200, bgra, false, &preview) ||
+      !writePanelPng(png, 2160, 1200, bgra)) {
+    std::fprintf(stderr, "Could not render the MacRiftVR home panel.\n");
+    return 1;
+  }
+  return 0;
 }
 
 // --panel-check: the lens-check grid for a headset's model, drawn as the headset is drawn but into a picture; each
@@ -172,25 +217,9 @@ int panelCheck(const std::string &key, const std::string &png) {
                 100.0 * lit / (static_cast<double>(w) * h), ok ? "ok" : "FAIL");
     failures += !ok;
   }
-  if (!png.empty()) {
-    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    CGContextRef context = CGBitmapContextCreate(bgra.data(), width, height, 8, width * 4, space,
-                                                 static_cast<uint32_t>(kCGImageAlphaNoneSkipFirst) |
-                                                     static_cast<uint32_t>(kCGBitmapByteOrder32Little));
-    CGImageRef image = context ? CGBitmapContextCreateImage(context) : nullptr;
-    CGImageDestinationRef out = image ? CGImageDestinationCreateWithURL(
-                                            (__bridge CFURLRef)[NSURL fileURLWithPath:@(png.c_str())],
-                                            CFSTR("public.png"), 1, nullptr)
-                                      : nullptr;
-    if (out) {
-      CGImageDestinationAddImage(out, image, nullptr);
-      CGImageDestinationFinalize(out);
-      CFRelease(out);
-    }
-    CGImageRelease(image);
-    if (context)
-      CGContextRelease(context);
-    CGColorSpaceRelease(space);
+  if (!png.empty() && !writePanelPng(png, width, height, bgra)) {
+    std::fprintf(stderr, "--panel-check: could not write %s\n", png.c_str());
+    ++failures;
   }
   std::printf("%s: %s panel %ux%u\n", failures ? "FAILED" : "PASSED", key.c_str(), width, height);
   return failures ? 1 : 0;
@@ -513,6 +542,7 @@ int main(int argc, char **argv) {
   @autoreleasepool {
     std::string driver_name;
     ServerOptions server_options;
+    int web_fd = -1;
     SimOptions sim;
     AlvrOptions alvr;
     RiftOptions rift;
@@ -533,6 +563,8 @@ int main(int argc, char **argv) {
       };
       if (arg == "--driver")
         driver_name = value();
+      else if (arg == "--macrift-web")
+        web_fd = 3;
       else if (arg == "--port")
         server_options.port = static_cast<uint16_t>(std::atoi(value()));
       else if (arg == "--config-dir")
@@ -552,7 +584,49 @@ int main(int argc, char **argv) {
         alvr.foveated_encoding = sim.foveated_encoding = true;
       else if (arg == "--verbose")
         g_verbose = true;
-      else if (arg == "--eye") {
+      else if (arg == "--macrift-home-assets")
+        rift.home_assets = value();
+      else if (arg == "--macrift-home-light")
+        rift.home_light = true;
+      else if (arg == "--macrift-desktop-permission") {
+        const std::string kind = value();
+        if (kind == "screen")
+          return CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() ? 0 : 1;
+        if (kind == "control")
+          return CGPreflightPostEventAccess() || CGRequestPostEventAccess() ? 0 : 1;
+        return 2;
+      } else if (arg == "--macrift-desktop-view") {
+        const auto percent = [&](int min, int max) {
+          const std::string_view input = value();
+          int number = 0;
+          const auto [end, error] = std::from_chars(input.begin(), input.end(), number);
+          return error == std::errc{} && end == input.end() && number >= min && number <= max &&
+              number % DesktopViewSettings::step == 0 ? number : 0;
+        };
+        const int zoom = percent(DesktopViewSettings::min_zoom, DesktopViewSettings::max_zoom);
+        const int size = percent(DesktopViewSettings::min_size, DesktopViewSettings::max_size);
+        const std::string_view border = value();
+        if (!zoom || !size || (border != "0" && border != "1")) {
+          std::fprintf(stderr, "--macrift-desktop-view needs a valid zoom, screen size, and 0 or 1 for the frame\n");
+          return 2;
+        }
+        rift.desktop_view = {static_cast<uint16_t>(zoom), static_cast<uint8_t>(size), border == "1"};
+      }
+      else if (arg == "--macrift-home-hands")
+        rift.home_hands = true;
+      else if (arg == "--room") {
+        const auto room_value = [&]() {
+          char *end = nullptr;
+          const char *input = value();
+          const float result = std::strtof(input, &end);
+          return end == input || *end != '\0' ? -1.0f : result;
+        };
+        rift.room = {room_value(), room_value(), room_value()};
+        if (!validRoomSetup(rift.room)) {
+          std::fprintf(stderr, "--room needs a valid eye height and play-area size\n");
+          return 2;
+        }
+      } else if (arg == "--eye") {
         unsigned w = 0, h = 0;
         if (std::sscanf(value(), "%ux%u", &w, &h) != 2 || !w || !h || (w & 1) || (h & 1)) {
           std::fprintf(stderr, "--eye wants WxH with even numbers\n");
@@ -607,7 +681,12 @@ int main(int argc, char **argv) {
         return foveationCheck();
       else if (arg == "--upscale-check")
         return upscaleCheck();
-      else if (arg == "--panel-check") {
+      else if (arg == "--macrift-home-check") {
+        const std::string assets = value();
+        const std::string png = value();
+        const float yaw = static_cast<float>(std::atof(value()));
+        return macRiftHomeCheck(png, {assets, yaw, rift.home_light, i + 1 < argc ? argv[i + 1] : ""});
+      } else if (arg == "--panel-check") {
         const std::string key = value();
         return panelCheck(key, value());
       } else if (arg == "--exit-after-session")
@@ -636,7 +715,8 @@ int main(int argc, char **argv) {
     }
 
     std::unique_ptr<Driver> driver;
-    if (driver_name == "rift" || driver_name == "lighthouse" || driver_name == "psvr2") {
+    if (driver_name == "cv1" || driver_name == "rift" || driver_name == "lighthouse" || driver_name == "psvr2") {
+      rift.cv1_only = driver_name == "cv1";
       rift.lighthouse = driver_name == "lighthouse";
       rift.psvr2 = driver_name == "psvr2";
       driver = makeRiftDriver(rift);
@@ -663,6 +743,7 @@ int main(int argc, char **argv) {
       driver = makeSimDriver(sim);
     }
 
+    Driver *web_driver = driver.get();
     const bool server_driver_needs_main_run_loop = driver->needsMainRunLoop();
     Server server(std::move(driver), server_options);
     g_server = &server;
@@ -672,6 +753,13 @@ int main(int argc, char **argv) {
     const bool app = server_driver_needs_main_run_loop;
     if (!server.start())
       return 1;
+    std::thread web;
+    if (web_fd >= 0) {
+      web = std::thread([&] {
+        runMacRiftWeb(web_fd, *web_driver);
+        server.requestStop();
+      });
+    }
     if (app) {
       // the driver puts a window on the headset's display: the main thread runs AppKit, the server a thread of its own
       [NSApplication sharedApplication];
@@ -697,6 +785,10 @@ int main(int argc, char **argv) {
       serving.join();
     } else {
       server.run();
+    }
+    if (web.joinable()) {
+      shutdown(web_fd, SHUT_RDWR);
+      web.join();
     }
     g_server = nullptr;
     logInfo("stopped");

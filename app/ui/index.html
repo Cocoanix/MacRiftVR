@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'">
+  <title>MacRiftVR</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="calibration.js" defer></script>
+  <script src="ui.js" defer></script>
+</head>
+<body>
+  <div class="titlebar" aria-hidden="true"></div>
+  <div class="shell">
+    <aside class="rail">
+      <div class="brand"><svg aria-hidden="true"><use href="../generated/icons.svg#head_mounted_device"/></svg>MacRiftVR</div>
+      <nav aria-label="MacRiftVR">
+        <button type="button" class="nav-button" data-page="overview" aria-current="page"><svg aria-hidden="true"><use href="../generated/icons.svg#head_mounted_device"/></svg><span>Headset</span></button>
+        <button type="button" class="nav-button" data-page="web"><svg aria-hidden="true"><use href="../generated/icons.svg#language"/></svg><span>Chrome VR</span></button>
+        <button type="button" class="nav-button" data-page="steam"><svg aria-hidden="true"><use href="../generated/icons.svg#sports_esports"/></svg><span>SteamVR</span></button>
+        <button type="button" class="nav-button" data-page="calibration"><svg aria-hidden="true"><use href="../generated/icons.svg#tune"/></svg><span>Calibration</span></button>
+        <button type="button" class="nav-button" data-page="diagnostics"><svg aria-hidden="true"><use href="../generated/icons.svg#terminal"/></svg><span>Diagnostics</span></button>
+        <button type="button" class="nav-button" data-page="settings"><svg aria-hidden="true"><use href="../generated/icons.svg#settings"/></svg><span>Settings</span></button>
+      </nav>
+      <div class="rail-footer">
+        <button type="button" class="icon-button" id="theme" aria-label="Switch to light mode" title="Switch to light mode"><svg aria-hidden="true"><use href="../generated/icons.svg#light_mode"/></svg></button>
+        <span>macOS · Apple silicon</span>
+      </div>
+    </aside>
+    <main>
+      <div class="workspace">
+        <div class="topline">
+          <span id="section-title">Headset</span>
+          <div class="service-indicator"><i id="service-dot"></i><span id="service-label">Service stopped</span></div>
+        </div>
+
+        <section id="overview" data-view class="view">
+          <header class="headset-header">
+            <div class="headset-info">
+              <h1>Oculus Rift CV1</h1>
+              <p class="device-spec">2160 × 1200 <span aria-hidden="true">·</span> 90 Hz</p>
+            </div>
+            <svg class="headset-icon" aria-hidden="true"><use href="../generated/icons.svg#head_mounted_device"/></svg>
+          </header>
+          <div class="button-row headset-actions">
+            <button type="button" id="service" class="primary">
+              <svg aria-hidden="true"><use href="../generated/icons.svg#play_arrow"/></svg><span>Start headset</span>
+            </button>
+            <button type="button" id="recenter" class="secondary" disabled>
+              <svg aria-hidden="true"><use href="../generated/icons.svg#my_location"/></svg>Recenter view
+            </button>
+          </div>
+          <section class="section-block" aria-labelledby="connections-title">
+            <div class="section-header"><h2 id="connections-title">Connections</h2><button class="icon-button" type="button" id="refresh" aria-label="Refresh connections" title="Refresh connections"><svg aria-hidden="true"><use href="../generated/icons.svg#refresh"/></svg></button></div>
+            <dl class="status-list">
+              <div><dt><svg aria-hidden="true"><use href="../generated/icons.svg#usb"/></svg>Headset USB</dt><dd id="usb-state">Checking…</dd></div>
+              <div><dt><svg aria-hidden="true"><use href="../generated/icons.svg#monitor"/></svg>HDMI display</dt><dd id="display-state">Waiting for service</dd></div>
+              <div><dt><svg aria-hidden="true"><use href="../generated/icons.svg#sensors"/></svg>Rift Sensors</dt><dd id="sensor-state">Checking…</dd></div>
+              <div><dt><svg aria-hidden="true"><use href="../generated/icons.svg#sports_esports"/></svg>Touch controllers</dt><dd id="controller-state">Waiting for service</dd></div>
+            </dl>
+          </section>
+          <section class="display-setup" aria-labelledby="display-setup-title">
+            <svg aria-hidden="true"><use href="../generated/icons.svg#cable"/></svg>
+            <div><h2 id="display-setup-title">Display setup</h2><p id="display-hint">Enable the macOS display override once, then reconnect the headset’s HDMI cable.</p></div>
+            <button type="button" class="secondary" id="enable-display">Enable display</button>
+          </section>
+        </section>
+
+        <section id="web" data-view class="view" hidden>
+          <header class="page-header"><h1>Chrome VR</h1><p>Use your Rift for WebXR and video in your regular profile with Chrome 148 or later.</p></header>
+          <section class="panel" aria-labelledby="chrome-extension-title">
+            <h2 id="chrome-extension-title">MacRiftVR Chrome extension</h2>
+            <ol class="extension-steps">
+              <li>Open extension setup. In Chrome, turn on <strong>Developer mode</strong> and choose <strong>Load unpacked</strong>.</li>
+              <li>Select the highlighted <strong>chrome-extension</strong> folder. Its path is also copied to your clipboard.</li>
+              <li>Start the headset, open a site, then choose <strong>Enable Rift on this site</strong> from the MacRiftVR extension.</li>
+            </ol>
+            <div class="button-row">
+              <button type="button" class="primary" id="setup-extension"><svg aria-hidden="true"><use href="../generated/icons.svg#open_in_new"/></svg>Open extension setup</button>
+            </div>
+          </section>
+          <button type="button" class="text-link" id="open-web">Open separate Chrome window</button>
+          <p id="browser-state" class="session-status" role="status"></p>
+        </section>
+
+        <section id="steam" data-view class="view" hidden>
+          <header class="page-header"><h1>SteamVR</h1><p>Run compatible Windows VR games through MetalSharp’s Windows Steam and Mullion.</p></header>
+          <section class="panel" aria-labelledby="steam-title">
+            <h2 id="steam-title">SteamVR setup</h2><p id="steam-state">Checking for MetalSharp…</p>
+            <div class="button-row">
+              <button type="button" class="secondary" id="metalsharp"><svg aria-hidden="true"><use href="../generated/icons.svg#open_in_new"/></svg>Get MetalSharp</button>
+              <button type="button" class="primary" id="steam-setup" disabled>Configure SteamVR</button>
+              <button type="button" class="secondary" id="steam-open" disabled><svg aria-hidden="true"><use href="../generated/icons.svg#play_arrow"/></svg>Launch SteamVR</button>
+            </div>
+          </section>
+          <form class="section-block" id="steam-form">
+            <label for="steam-id">Steam game app ID</label>
+            <div class="input-action"><input id="steam-id" inputmode="numeric" pattern="[0-9]{1,10}" maxlength="10" required><button type="submit" class="secondary" id="steam-game" disabled>Launch game in VR</button></div>
+          </form>
+        </section>
+
+        <section id="calibration" data-view class="view" hidden>
+          <header class="page-header"><h1>Calibration</h1><p>Set up the Rift Sensors, floor level, and headset fit.</p></header>
+          <section aria-labelledby="sensor-calibration-title">
+            <div class="section-header"><h2 id="sensor-calibration-title">Rift Sensors</h2></div>
+            <p class="calibration-help">Aim each sensor at your play area. Move the headset slowly from side to side until the sensors find it.</p>
+            <p id="calibration-sensor-summary" class="calibration-help" role="status">Start the headset to check the sensors.</p>
+            <dl class="status-list" id="calibration-sensors" hidden></dl>
+            <figure class="tracking-map" id="tracking-map" hidden>
+              <canvas aria-hidden="true"></canvas>
+              <figcaption>Top-down view. The arrows show where each sensor points.</figcaption>
+            </figure>
+            <div class="button-row calibration-actions">
+              <button type="button" class="primary" id="calibration-start">Start headset</button>
+              <button type="button" class="secondary" id="calibration-rescan" disabled>Recalibrate sensors</button>
+            </div>
+          </section>
+
+          <section class="section-block" aria-labelledby="room-calibration-title">
+            <h2 id="room-calibration-title">Room setup</h2>
+            <p class="calibration-help">Measure from the floor to your eyes in your usual playing position. When capturing, put on the Rift and face forward from the center of your space.</p>
+            <form class="panel calibration-form" id="room-form">
+              <div class="room-fields">
+                <label for="eye-height">Eye height (cm)<input type="number" id="eye-height" min="40" max="240" step="0.1" value="160" required></label>
+                <label for="room-width">Clear width (m)<input type="number" id="room-width" min="0.5" max="10" step="0.01"></label>
+                <label for="room-depth">Clear depth (m)<input type="number" id="room-depth" min="0.5" max="10" step="0.01"></label>
+              </div>
+              <p>Width and depth are optional. Enter both to share a rectangular play area with compatible OpenXR and WebXR apps.</p>
+              <div class="button-row">
+                <button type="submit" class="primary" id="capture-room" disabled>Capture room in 5 s</button>
+                <button type="button" class="secondary" id="cancel-room" hidden>Cancel capture</button>
+              </div>
+              <p id="room-status" role="status">Floor and forward direction are captured for the current headset session.</p>
+            </form>
+          </section>
+
+          <section class="section-block" aria-labelledby="optics-calibration-title">
+            <h2 id="optics-calibration-title">Headset fit</h2>
+            <p class="calibration-help">Use the lens grid and adjust the Rift’s slider until the center lines look sharp.</p>
+            <dl class="status-list">
+              <div><dt>Lens slider</dt><dd id="calibration-slider">Waiting for headset</dd></div>
+              <div><dt>Render lens spacing</dt><dd id="calibration-ipd">Waiting for headset</dd></div>
+            </dl>
+            <div class="button-row calibration-actions">
+              <button type="button" class="secondary" id="calibration-grid" aria-pressed="false" disabled>Show lens grid</button>
+            </div>
+          </section>
+
+          <section class="section-block" aria-labelledby="touch-calibration-title">
+            <h2 id="touch-calibration-title">Touch controllers</h2>
+            <p class="calibration-help">Wake your paired controllers, then move the sticks and press the triggers and grips to check input.</p>
+            <div class="controller-checks">
+              <section aria-labelledby="left-controller-title">
+                <h3 id="left-controller-title">Left Touch</h3>
+                <p id="left-controller-status">Waiting for controller</p>
+                <p id="left-controller-inputs" hidden></p>
+                <button type="button" class="secondary" id="left-controller-vibrate" disabled>Test left vibration</button>
+              </section>
+              <section aria-labelledby="right-controller-title">
+                <h3 id="right-controller-title">Right Touch</h3>
+                <p id="right-controller-status">Waiting for controller</p>
+                <p id="right-controller-inputs" hidden></p>
+                <button type="button" class="secondary" id="right-controller-vibrate" disabled>Test right vibration</button>
+              </section>
+            </div>
+          </section>
+        </section>
+
+        <section id="diagnostics" data-view class="view" hidden>
+          <header class="page-header"><h1>Diagnostics</h1><p>Inspect the headset service’s output to troubleshoot USB, display, and tracking.</p></header>
+          <div class="section-header"><h2>Service log</h2><button type="button" class="secondary" id="copy-log"><svg aria-hidden="true"><use href="../generated/icons.svg#content_copy"/></svg>Copy log</button></div>
+          <pre id="log" tabindex="0" aria-label="Service log">No service output yet.</pre>
+        </section>
+
+        <section id="settings" data-view class="view" hidden>
+          <header class="page-header"><h1>Settings</h1></header>
+          <form id="settings-form" class="panel">
+            <label for="ipd">Lens separation override (mm)</label>
+            <input id="ipd" type="number" step="any" min="50" max="80" placeholder="Use headset slider">
+            <label for="home-appearance">Controller appearance in headset home</label>
+            <select id="home-appearance" aria-describedby="home-appearance-help">
+              <option value="touch">Original Rift Touch</option>
+              <option value="hands">Virtual hands</option>
+            </select>
+            <p id="home-appearance-help">Both styles use your Touch controllers for tracking and input.</p>
+            <label class="checkbox"><input type="checkbox" id="grid"><span>Show the calibration grid in the headset</span></label>
+            <label class="checkbox"><input type="checkbox" id="verbose"><span>Enable detailed service logging</span></label>
+            <div class="button-row"><button type="submit" class="primary" id="save">Save settings</button></div>
+          </form>
+          <section class="section-block" aria-labelledby="desktop-access-title">
+            <h2 id="desktop-access-title">Desktop access</h2>
+            <p>Allow Screen Recording to see the Mac in your Rift. Allow Accessibility to click, drag, and scroll with Touch.</p>
+            <div class="button-row">
+              <button type="button" class="secondary" id="desktop-screen-access">Allow Screen Recording</button>
+              <button type="button" class="secondary" id="desktop-control-access">Allow Accessibility</button>
+            </div>
+          </section>
+          <section class="section-block">
+            <h2>macOS display override</h2>
+            <p id="override-state">Checking display settings…</p>
+            <button type="button" class="secondary" id="restore-display">Restore macOS default</button>
+          </section>
+        </section>
+        <div id="notice" class="notice" role="status" hidden></div>
+      </div>
+    </main>
+  </div>
+</body>
+</html>

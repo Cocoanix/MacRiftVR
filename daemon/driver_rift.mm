@@ -41,6 +41,7 @@
 #include "psvr2_protocol.h"
 #include "rift_s_protocol.h"
 #include "window_capture.h"
+#include "rift_home.h"
 #include "metalvr_math.h"
 
 #ifdef METALVR_RIFT_TRACKING
@@ -409,7 +410,7 @@ struct Home {
   float4 columns[3]; // head to world
   float4 eye[2];     // each eye's position in the world, meters (the head is at the origin)
   float4 window;     // x: 1 when a window is shown; y: its height over its width
-  float4 logo;       // x: 1 when there is a logo; y: its height over its width
+  float4 logo;       // x: has texture; y: height over width; z: MacRiftVR status panel; w: baked sky
   float4 passthrough; // x: 1 when the headset's cameras are shown; y: the tangent of their half field of view;
                       // z: 1 when the picture holds both eyes side by side
   // each Touch controller, in the world with the head at the origin: where it is, its three axes, and its inputs.
@@ -421,6 +422,10 @@ struct Home {
   float4 hand_z[2];
   float4 hand_in0[2];
   float4 hand_in1[2];
+  float4 cursor;    // menu UV, visibility
+  float4 surface;   // menu width, distance, controller appearance, controller projection tangent
+  float4 desktop;   // desktop image rectangle in the menu's UV coordinates
+  float4 desktop_crop; // visible rectangle in the captured display's UV coordinates
   uint test_scene;
 };
 
@@ -510,6 +515,51 @@ static float3 space_color(float3 w) {
   return color;
 }
 
+// The MacRiftVR home has a broad spiral above and to the right of the panel.
+static float3 macrift_sky(float3 dir) {
+  float3 color = space_color(dir) * 0.46;
+  const float3 center = normalize(float3(0.49, 0.26, -0.83));
+  if (dot(dir, center) < 0.80)
+    return color;
+
+  const float3 right = normalize(cross(center, float3(0.0, 1.0, 0.0)));
+  const float3 up = cross(right, center);
+  const float2 tangent = float2(dot(dir, right), dot(dir, up)) / 0.27;
+  const float2 q = float2(dot(tangent, float2(0.89, 0.46)),
+                          dot(tangent, float2(-0.46, 0.89)) / 0.57);
+  const float r = length(q);
+  const float angle = atan2(q.y, q.x);
+  const float feather = 1.0 - smoothstep(1.35, 2.45, r);
+  const float knots = fbm(float3(q * 5.0, 3.0));
+  const float dust = smoothstep(0.30, 0.70, fbm(float3(q * 9.0, 7.0)));
+  const float phase = angle * 2.0 - log(r + 0.15) * 4.8 + knots * 1.15;
+  const float arms = pow(0.5 + 0.5 * cos(phase), 2.8);
+  const float disk = feather * exp(-1.6 * r) * (0.19 + 1.4 * arms * knots) * (1.0 - dust * 0.7);
+  const float nucleus = 0.48 * exp(-56.0 * r * r) + 0.13 * exp(-8.0 * r * r);
+  const float3 arm_color = mix(float3(0.30, 0.36, 0.85), float3(0.74, 0.41, 0.77), knots);
+  return color + arm_color * disk + float3(1.0, 0.75, 0.57) * nucleus;
+}
+
+// Generate the static sky in world directions once, so headset refreshes only sample it.
+kernel void bake_macrift_sky(texture2d<half, access::write> sky [[texture(0)]],
+                             uint2 pixel [[thread_position_in_grid]]) {
+  if (pixel.x >= sky.get_width() || pixel.y >= sky.get_height())
+    return;
+  const float2 uv = (float2(pixel) + 0.5) / float2(sky.get_width(), sky.get_height());
+  const float azimuth = (uv.x - 0.5) * 2.0 * M_PI_F;
+  const float elevation = (0.5 - uv.y) * M_PI_F;
+  const float3 dir = float3(sin(azimuth) * cos(elevation), sin(elevation), -cos(azimuth) * cos(elevation));
+  sky.write(half4(half3(macrift_sky(dir)), 1.0h), pixel);
+}
+
+static float3 sample_macrift_sky(float3 dir, texture2d<float> sky) {
+  constexpr sampler sky_sampler(address::repeat, filter::linear);
+  const float longitude = atan2(dir.x, -dir.z) / (2.0 * M_PI_F) + 0.5;
+  const float latitude = acos(clamp(dir.y, -1.0, 1.0)) / M_PI_F;
+  const float half_pixel = 0.5 / float(sky.get_height());
+  return sky.sample(sky_sampler, float2(longitude, clamp(latitude, half_pixel, 1.0 - half_pixel))).rgb;
+}
+
 // Where a ray from `origin` along `dir` meets a panel facing the viewer (+z) at `center`, as UV in [0, 1] with v
 // down; false when it misses
 static bool panel_hit(float3 origin, float3 dir, float3 center, float2 size, thread float2 &uv) {
@@ -527,10 +577,30 @@ static bool panel_hit(float3 origin, float3 dir, float3 center, float2 size, thr
 static float4 panels(float3 origin, float3 dir, constant Home &home, texture2d<float> logo, texture2d<float> window,
                      sampler s) {
   float2 uv;
+  const bool status_panel = home.logo.z > 0.5;
+  if (status_panel) {
+    const float width = home.surface.x;
+    const float3 center = float3(0.0, 0.0, -home.surface.y);
+    if (panel_hit(origin, dir, center, float2(width, width * home.logo.y), uv)) {
+      float4 color = logo.sample(s, uv);
+      if (home.desktop.z > 0.0) {
+        const float2 desktopUV = (uv - home.desktop.xy) / home.desktop.zw;
+        if (all(desktopUV >= 0.0) && all(desktopUV <= 1.0))
+          color = float4(window.sample(s, home.desktop_crop.xy + desktopUV * home.desktop_crop.zw).rgb, 1.0);
+      }
+      if (home.cursor.z > 0.5) {
+        float distance = length((uv - home.cursor.xy) * float2(1.0, home.logo.y));
+        float edge = 1.0 - smoothstep(0.010, 0.012, distance);
+        float dot = 1.0 - smoothstep(0.006, 0.008, distance);
+        color.rgb = mix(color.rgb, mix(float3(0.02), float3(0.84, 0.72, 1.0), dot), edge);
+      }
+      return color;
+    }
+  }
   const bool has_window = home.window.x > 0.5;
   if (has_window) {
-    const float width = 2.4;
-    const float3 center = float3(0.0, -0.15, -2.4);
+    const float width = status_panel ? 1.6 : 2.4;
+    const float3 center = float3(status_panel ? 2.0 : 0.0, -0.15, -2.4);
     float2 size = float2(width, width * home.window.y);
     // a faint frame around the screen
     float2 frame_uv;
@@ -540,7 +610,7 @@ static float4 panels(float3 origin, float3 dir, constant Home &home, texture2d<f
       return float4(0.10, 0.10, 0.16, 1.0);
     }
   }
-  if (home.logo.x > 0.5) {
+  if (!status_panel && home.logo.x > 0.5) {
     const float width = has_window ? 1.5 : 2.0;
     const float3 center = has_window ? float3(0.0, 1.2, -2.6) : float3(0.0, 0.05, -2.6);
     if (panel_hit(origin, dir, center, float2(width, width * home.logo.y), uv)) {
@@ -658,6 +728,36 @@ static float2 touch_map(float3 p, TouchInputs in) {
   return result;
 }
 
+static float hand_map(float3 position, TouchInputs input) {
+  const float3 center = float3(-0.006, -0.035, 0.038);
+  const float3 p = position - center;
+  const float3 size = float3(0.032, 0.017, 0.040);
+  float shape = (length(p / size) - 1.0) * min(size.x, min(size.y, size.z));
+  shape = smooth_min(shape, sd_capsule(position, center + float3(-0.004, -0.006, 0.024),
+                                      center + float3(-0.008, -0.022, 0.074), 0.019), 0.009);
+  for (int finger = 0; finger < 4; ++finger) {
+    const float3 lengths = float3(0.045, 0.047, 0.041);
+    const float extension = finger == 3 ? 0.032 : lengths[finger];
+    const float curl = finger == 0 ? input.trigger : input.grip;
+    const float x = 0.023 - 0.015 * float(finger);
+    const float3 base = center + float3(x, 0.0, -0.027 + float(finger) * 0.003);
+    const float3 joint = base + float3(0.0, -0.005 - curl * 0.019, -extension * 0.61);
+    const float3 tip = joint + float3(0.0, -0.005 - curl * 0.014, -extension * (0.39 - 0.57 * curl));
+    const float radius = 0.009 - 0.0007 * float(finger);
+    shape = smooth_min(shape, sd_capsule(position, base, joint, radius), 0.005);
+    shape = min(shape, sd_capsule(position, joint, tip, radius * 0.87));
+  }
+  const float3 thumb = center + float3(0.027, -0.001, 0.011);
+  const float3 bend = thumb + float3(0.018, 0.006, -0.014);
+  const float3 tip = bend + float3(0.004, 0.002, -0.025);
+  shape = smooth_min(shape, sd_capsule(position, thumb, bend, 0.011), 0.005);
+  return min(shape, sd_capsule(position, bend, tip, 0.009));
+}
+
+static float2 controller_map(float3 p, TouchInputs in, bool hand_style) {
+  return hand_style ? float2(hand_map(p, in), 0.0) : touch_map(p, in);
+}
+
 // The Touch controllers, as a colour and how much it covers: each one ray-marched in its own frame, shaded as
 // dark plastic, with the part being touched or pressed lit in the hand's colour.
 static float4 hands(float3 origin, float3 dir, constant Home &home) {
@@ -667,7 +767,10 @@ static float4 hands(float3 origin, float3 dir, constant Home &home) {
     if (home.hand_in1[i].z < 0.5)
       continue;
     const float side = home.hand_in1[i].w;
-    const float3 tint = i == 0 ? float3(0.25, 0.55, 1.00) : float3(0.72, 0.38, 1.00);
+    const bool macrift = home.logo.z > 0.5;
+    const bool hand_style = home.surface.z > 1.5;
+    const float3 tint = macrift ? float3(0.76, 0.61, 1.00)
+        : i == 0 ? float3(0.25, 0.55, 1.00) : float3(0.72, 0.38, 1.00);
     const float3 ax = home.hand_x[i].xyz, ay = home.hand_y[i].xyz, az = home.hand_z[i].xyz;
     // the ray in the controller's frame, mirrored for the left hand
     float3 rel = origin - home.hand_pos[i].xyz;
@@ -682,9 +785,10 @@ static float4 hands(float3 origin, float3 dir, constant Home &home) {
       result = float4(tint, 0.45);
     }
 
-    // everything of the controller is inside this sphere: most rays miss it and stop here
-    const float3 bound_center = float3(0.012, -0.022, 0.028);
-    const float bound_radius = 0.105;
+    // The CV1 mesh is drawn separately with its original material. This pass draws the pointing ray.
+    if (home.surface.z > 0.5 && !hand_style) continue;
+    const float3 bound_center = hand_style ? float3(0.0, -0.032, 0.047) : float3(0.012, -0.022, 0.028);
+    const float bound_radius = hand_style ? 0.123 : 0.105;
     float3 oc = ro - bound_center;
     float b = dot(oc, rd), c = dot(oc, oc) - bound_radius * bound_radius;
     float h = b * b - c;
@@ -709,7 +813,7 @@ static float4 hands(float3 origin, float3 dir, constant Home &home) {
     float2 hit = float2(1.0, 0.0);
     bool found = false;
     for (int step = 0; step < 56 && t < t_end; ++step) {
-      hit = touch_map(ro + rd * t, in);
+      hit = controller_map(ro + rd * t, in, hand_style);
       if (hit.x < 0.00025) {
         found = true;
         break;
@@ -722,9 +826,9 @@ static float4 hands(float3 origin, float3 dir, constant Home &home) {
 
     float3 pos = ro + rd * t;
     const float2 e = float2(0.0004, 0.0);
-    float3 n = normalize(float3(touch_map(pos + e.xyy, in).x - touch_map(pos - e.xyy, in).x,
-                                touch_map(pos + e.yxy, in).x - touch_map(pos - e.yxy, in).x,
-                                touch_map(pos + e.yyx, in).x - touch_map(pos - e.yyx, in).x));
+    float3 n = normalize(float3(controller_map(pos + e.xyy, in, hand_style).x - controller_map(pos - e.xyy, in, hand_style).x,
+                                controller_map(pos + e.yxy, in, hand_style).x - controller_map(pos - e.yxy, in, hand_style).x,
+                                controller_map(pos + e.yyx, in, hand_style).x - controller_map(pos - e.yyx, in, hand_style).x));
     // how lit up the part is: touched a little, pressed fully, and by how far for the trigger, grip and stick
     const int material = int(hit.y + 0.5);
     float glow = 0.0;
@@ -746,12 +850,37 @@ static float4 hands(float3 origin, float3 dir, constant Home &home) {
     float light = 0.22 + 0.78 * max(dot(world_n, normalize(float3(0.25, 0.85, 0.45))), 0.0);
     float facing = max(dot(world_n, -dir), 0.0);
     float rim = pow(1.0 - facing, 3.0);
-    float3 base = material == 0 ? float3(0.055, 0.058, 0.066) : float3(0.11, 0.115, 0.13);
+    float3 base = hand_style ? float3(0.40, 0.39, 0.42)
+        : material == 0 ? float3(0.055, 0.058, 0.066) : float3(0.11, 0.115, 0.13);
     float3 shaded = base * light + float3(0.20) * pow(facing, 24.0) * light + tint * 0.22 * rim;
     shaded += tint * glow * (0.55 + 0.45 * facing);
     result = float4(shaded, 1.0);
   }
   return result;
+}
+
+struct TouchVertex {
+  packed_float3 position;
+  packed_float3 normal;
+  packed_float2 uv;
+};
+struct TouchRaster {
+  float4 position [[position]];
+  float3 normal;
+  float2 uv;
+};
+vertex TouchRaster touch_model_vertex(uint index [[vertex_id]], const device TouchVertex *vertices [[buffer(0)]],
+                                     constant float4 *pose [[buffer(1)]]) {
+  const TouchVertex v = vertices[index];
+  const float3 p = qrot(pose[1], float3(v.position)) + pose[0].xyz;
+  const float depth = -p.z;
+  return {float4(p.xy / pose[0].w, 1.001 * depth - 0.01001, depth), qrot(pose[2], float3(v.normal)), float2(v.uv)};
+}
+fragment float4 touch_model_fragment(TouchRaster in [[stage_in]], texture2d<float> material [[texture(0)]]) {
+  constexpr sampler s(filter::linear, address::clamp_to_edge);
+  const float3 base = material.sample(s, in.uv).rgb;
+  const float light = 0.34 + 0.66 * max(0.0, dot(normalize(in.normal), normalize(float3(0.24, 0.82, 0.52))));
+  return float4(mix(base, float3(0.09), 0.27) * light, 1.0);
 }
 
 // The headset's cameras, as straight-ahead views of a fixed field of view: what the eye looks at in the head's frame,
@@ -768,6 +897,7 @@ static float3 passthrough_color(float3 dir_head, uint eye, constant Home &home, 
 fragment float4 scene(VOut in [[stage_in]], constant Distortion &d [[buffer(0)]], constant Home &home [[buffer(1)]],
                       constant Lens &lens [[buffer(2)]], texture2d<float> logo [[texture(0)]],
                       texture2d<float> window [[texture(1)]], texture2d<float> camera [[texture(2)]],
+                      texture2d<float> sky [[texture(3)]], texture2d<float> models [[texture(4)]],
                       sampler s [[sampler(0)]]) {
   float2 t[3];
   channel_tangents(d, lens, in.position.xy, t);
@@ -776,7 +906,7 @@ fragment float4 scene(VOut in [[stage_in]], constant Distortion &d [[buffer(0)]]
                                   qrot(lens.eye_rotation, float3(0, 0, 1)));
   float3x3 head_to_world = float3x3(home.columns[0].xyz, home.columns[1].xyz, home.columns[2].xyz) * eye_to_head;
   float3 color;
-  if (home.test_scene) {
+  if (home.test_scene && home.logo.z < 0.5) {
     for (int c = 0; c < 3; ++c) {
       // the eye looks down -z, with +y up: tangent y runs down
       float3 view = normalize(float3(t[c].x, -t[c].y, -1.0));
@@ -786,18 +916,32 @@ fragment float4 scene(VOut in [[stage_in]], constant Distortion &d [[buffer(0)]]
   }
   // the space is far away and soft: one look-up for all three colours; the panels are near and sharp: one per colour
   const float3 origin = home.eye[d.eye].xyz;
-  const float3 background = home.passthrough.x > 0.5
-      ? passthrough_color(normalize(eye_to_head * float3(t[1].x, -t[1].y, -1.0)), d.eye, home, camera, s)
-      : space_color(normalize(head_to_world * float3(t[1].x, -t[1].y, -1.0)));
+  const float3 view_ray = normalize(float3(t[1].x, -t[1].y, -1.0));
+  const float3 world_ray = normalize(head_to_world * view_ray);
+  float3 background;
+  if (home.passthrough.x > 0.5)
+    background = passthrough_color(eye_to_head * view_ray, d.eye, home, camera, s);
+  else if (home.logo.w > 0.5)
+    background = sample_macrift_sky(world_ray, sky);
+  else
+    background = space_color(world_ray);
   for (int c = 0; c < 3; ++c) {
     float3 dir = normalize(head_to_world * float3(t[c].x, -t[c].y, -1.0));
     float4 panel = panels(origin, dir, home, logo, window, s);
-    color[c] = mix(background[c], panel[c], panel.a);
+    color[c] = mix(home.test_scene ? grid_color(dir)[c] : background[c], panel[c], panel.a);
   }
   // the controllers are within arm's reach, in front of everything else. They are marched once, along the green
   // channel's ray: three marches a pixel would cost more than the colour fringe at their edges is worth.
-  float4 hand = hands(origin, normalize(head_to_world * float3(t[1].x, -t[1].y, -1.0)), home);
+  float4 hand = hands(origin, world_ray, home);
   color = mix(color, hand.rgb, hand.a);
+  if (home.surface.z == 1.0) {
+    float2 uv = t[1] / (home.surface.w * 2.0) + 0.5;
+    if (all(uv >= 0.0) && all(uv <= 1.0)) {
+      uv.x = (clamp(uv.x, 0.001, 0.999) + float(d.eye)) * 0.5;
+      const float4 mesh = models.sample(s, uv);
+      color = mesh.rgb + (1.0 - mesh.a) * color;
+    }
+  }
   return float4(color, 1.0);
 }
 )";
@@ -861,10 +1005,90 @@ struct HomeUniforms {
   float hand_z[2][4];
   float hand_in0[2][4]; // thumbstick x and y, trigger, grip
   float hand_in1[2][4]; // buttons pressed, buttons touched, 1 when it is on, -1 left or 1 right
+  float cursor[4];
+  float surface[4];
+  float desktop[4];
+  float desktop_crop[4];
   uint32_t test_scene;
   uint32_t pad[3];
 };
-static_assert(sizeof(HomeUniforms) == 336, "the shader's Home struct");
+static_assert(sizeof(HomeUniforms) == 400, "the shader's Home struct");
+
+void setDesktopView(HomeUniforms &home, CGRect image, CGRect crop) {
+  const auto setRect = [](float (&uniform)[4], CGRect rect) {
+    uniform[0] = rect.origin.x;
+    uniform[1] = rect.origin.y;
+    uniform[2] = rect.size.width;
+    uniform[3] = rect.size.height;
+  };
+  setRect(home.desktop, image);
+  setRect(home.desktop_crop, crop);
+}
+
+void setHomeView(HomeUniforms &home, mvr_quat q, mvr_vec3 head = {}, float ipd = 0) {
+  const mvr_vec3 axes[] = {quatRotate(q, {1, 0, 0}), quatRotate(q, {0, 1, 0}), quatRotate(q, {0, 0, 1})};
+  for (int axis = 0; axis < 3; ++axis) {
+    home.columns[axis][0] = axes[axis].x;
+    home.columns[axis][1] = axes[axis].y;
+    home.columns[axis][2] = axes[axis].z;
+  }
+  for (int eye = 0; eye < 2; ++eye) {
+    const mvr_vec3 eye_position = head + axes[0] * ((eye == 0 ? -0.5f : 0.5f) * ipd);
+    home.eye[eye][0] = eye_position.x;
+    home.eye[eye][1] = eye_position.y;
+    home.eye[eye][2] = eye_position.z;
+  }
+}
+
+void setHomePanel(HomeUniforms &home, id<MTLTexture> texture, bool is_status_panel, bool has_sky) {
+  home.logo[3] = has_sky ? 1 : 0;
+  if (!texture)
+    return;
+  home.logo[0] = 1;
+  home.logo[1] = static_cast<float>(texture.height) / texture.width;
+  home.logo[2] = is_status_panel ? 1 : 0;
+  if (is_status_panel) {
+    home.surface[0] = kRiftHomeWorldWidth;
+    home.surface[1] = kRiftHomeDistance;
+    home.surface[3] = kTouchViewTan;
+  }
+}
+
+void setHomeAim(HomeUniforms &home, const mvr_controller_state (&hands)[2]) {
+  for (int hand = 0; hand < 2; ++hand) {
+    const auto &c = hands[hand];
+    if (!(c.flags & MVR_CONTROLLER_POSE_VALID)) continue;
+    const auto &aim = c.aim;
+    const mvr_vec3 ax = quatRotate(aim.orientation, {1, 0, 0}), ay = quatRotate(aim.orientation, {0, 1, 0});
+    const mvr_vec3 az = quatRotate(aim.orientation, {0, 0, 1});
+    const float values[6][4] = {{aim.position.x, aim.position.y, aim.position.z, 0},
+                                {ax.x, ax.y, ax.z, 0}, {ay.x, ay.y, ay.z, 0}, {az.x, az.y, az.z, 0},
+                                {c.thumbstick_x, c.thumbstick_y, c.trigger, c.squeeze},
+                                {static_cast<float>(c.buttons), static_cast<float>(c.touches), 1,
+                                 hand == 0 ? -1.0f : 1.0f}};
+    std::memcpy(home.hand_pos[hand], values[0], sizeof(values[0]));
+    std::memcpy(home.hand_x[hand], values[1], sizeof(values[1]));
+    std::memcpy(home.hand_y[hand], values[2], sizeof(values[2]));
+    std::memcpy(home.hand_z[hand], values[3], sizeof(values[3]));
+    std::memcpy(home.hand_in0[hand], values[4], sizeof(values[4]));
+    std::memcpy(home.hand_in1[hand], values[5], sizeof(values[5]));
+  }
+}
+
+id<MTLTexture> drawHomeModels(RiftTouchModels *models, id<MTLCommandBuffer> command, HomeUniforms &home,
+                              mvr_quat rotation, const mvr_controller_state (&hands)[2], bool hand_style) {
+  if (hand_style) {
+    home.surface[2] = 2;
+    return nil;
+  }
+  if (!models || !models->ready()) return nil;
+  home.surface[2] = 1;
+  const mvr_vec3 eyes[] = {{home.eye[0][0], home.eye[0][1], home.eye[0][2]},
+                          {home.eye[1][0], home.eye[1][1], home.eye[1][2]}};
+  id<MTLTexture> texture = models->render(command, rotation, eyes, hands);
+  if (!texture) home.surface[2] = 0;
+  return texture;
+}
 
 // ---- the Touch controllers and the remote, through the headset's radio ----
 //
@@ -1128,6 +1352,18 @@ public:
     (void)out, (void)space;
 #endif
     return count;
+  }
+
+  void fillHealth(CalibrationSensor &sensor) const {
+#ifdef METALVR_RIFT_TRACKING
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    if (!tracker_)
+      return;
+    const auto health = mvr_rift_tracker_sensor_health(sensor.reference.serial);
+    sensor.frames = health.frames;
+    sensor.streaming = health.streaming != 0;
+    sensor.sees_headset = health.sees_headset != 0;
+#endif
   }
 
   // "12 and 0": the bright spots each camera sees now, which are LEDs when a device is in its view
@@ -1459,7 +1695,8 @@ public:
     }
   }
 
-  // a re-center (the headset put on, or the remote's Oculus button): the controllers' headings follow the head's
+  // a re-center (the headset put on, or the remote's or right Touch controller's Oculus button): the controllers'
+  // headings follow the head's
   void recenter() {
     std::lock_guard<std::mutex> lock(mutex_);
     for (Hand &h : hands_)
@@ -1506,12 +1743,14 @@ private:
   void touchInput(int hand, const uint8_t *m, int64_t now_ns) {
     std::lock_guard<std::mutex> lock(mutex_);
     Hand &h = hands_[hand];
-    if (!h.last_ns || now_ns - h.last_ns > kTouchGoneNs) {
+    const bool active = h.last_ns && now_ns - h.last_ns <= kTouchGoneNs;
+    if (!active) {
       logInfo("rift: %s Touch controller is on", hand == 0 ? "left" : "right");
       h.calibration_failed = false;
       h.calibration_attempts = 0;
       h.aligned = false;
     }
+    const bool was_oculus = active && (h.buttons & MVR_BUTTON_SYSTEM) != 0;
     h.last_ns = now_ns;
     const uint8_t buttons = m[19] & 0x0f;
     h.buttons = 0;
@@ -1523,6 +1762,9 @@ private:
       h.buttons |= hand == 0 ? MVR_BUTTON_MENU : MVR_BUTTON_SYSTEM;
     if (buttons & 0x08)
       h.buttons |= MVR_BUTTON_THUMBSTICK;
+    const bool oculus = hand == 1 && (h.buttons & MVR_BUTTON_SYSTEM) != 0;
+    if (oculus && !was_oculus)
+      recenter_requested_ = true;
     if (!h.calibrated)
       return;
     const TouchCalibration &c = h.cal;
@@ -1839,15 +2081,19 @@ public:
     h.has_imu = true;
   }
 
-  void input(int hand, const DirectControllerInput &input, int64_t time_ns) {
+  bool input(int hand, const DirectControllerInput &input, int64_t time_ns) {
     if (hand < 0 || hand > 1)
-      return;
+      return false;
     std::lock_guard<std::mutex> lock(mutex_);
     Hand &h = hands_[hand];
-    if (!h.last_ns || time_ns - h.last_ns > kTouchGoneNs)
+    const bool active = h.last_ns && time_ns - h.last_ns <= kTouchGoneNs;
+    if (!active)
       logInfo("direct: %s controller is on", hand == 0 ? "left" : "right");
+    const bool was_system = active && (h.input.buttons & MVR_BUTTON_SYSTEM) != 0;
+    const bool system = (input.buttons & MVR_BUTTON_SYSTEM) != 0;
     h.input = input;
     h.last_ns = time_ns;
+    return system && !was_system;
   }
 
   void grip(int hand, const mvr_pose &grip, const mvr_pose &aim) {
@@ -2018,7 +2264,11 @@ DirectModel unidentifiedModel(const RiftOptions &options) {
 class RiftDriver final : public Driver, public DirectHost {
 public:
   explicit RiftDriver(const RiftOptions &options) : options_(options), model_(unidentifiedModel(options)) {
-    space_.offset = {0.0f, options_.head_height, 0.0f};
+    room_ = options_.room;
+    space_.offset.y = room_.eye_height;
+    calibration_grid_ = options_.test_scene;
+    home_hands_ = options_.home_hands;
+    desktop_view_ = options_.desktop_view;
     touch_.setSensors(&sensors_);
     refresh_hz_ = model_.refresh_hz;
   }
@@ -2029,10 +2279,15 @@ public:
   bool needsMainRunLoop() const override { return true; }
 
   bool start() override {
-    if (!setUpGpu())
+    const bool macrift_home = options_.cv1_only && !options_.home_assets.empty();
+    if (!setUpGpu(macrift_home ? options_.home_assets : std::string{}))
       return false;
-    if (!options_.test_scene) {
-      logo_ = loadLogo();
+    if (!options_.test_scene || macrift_home) {
+      if (macrift_home) {
+        home_panel_ = std::make_unique<RiftHomePanel>(options_.home_assets, options_.home_light);
+        desktop_ = std::make_unique<RiftDesktopCapture>();
+      } else
+        logo_ = loadLogo();
       window_capture_ = makeWindowCapture();
     }
 
@@ -2045,8 +2300,8 @@ public:
   // Draws the lens-check grid for `model`, with the head straight ahead, through the same pipeline and uniforms the
   // headset is drawn with, into a panel-sized BGRA picture. For checking the lens models without a headset.
   bool drawTestPanel(const DirectModel &model, uint32_t width, uint32_t height, std::vector<uint8_t> &bgra,
-                     bool passthrough = false) {
-    if (!device_ && !setUpGpu())
+                     bool passthrough, const HomePanelPreview *preview) {
+    if (!device_ && !setUpGpu(preview ? preview->assets : std::string{}))
       return false;
     // for passthrough: a stereo camera picture whose left half is red and right half blue
     id<MTLTexture> camera = nil;
@@ -2062,6 +2317,47 @@ public:
           pixels[y * 64 + x] = x < 32 ? 0xffff0000u : 0xff0000ffu; // BGRA in memory: red, blue
       [camera replaceRegion:MTLRegionMake2D(0, 0, 64, 32) mipmapLevel:0 withBytes:pixels.data() bytesPerRow:64 * 4];
     }
+    id<MTLTexture> status_panel = nil;
+    id<MTLTexture> test_desktop = nil;
+    RiftHomeStatus status{width, height, static_cast<int>(std::lround(model.refresh_hz)), 635, 635, false, 3, 3};
+    if (preview) {
+      RiftHomePanel panel(preview->assets, preview->light);
+      if (preview->view == "lens") {
+        status.page = RiftHomePage::Lens;
+        status.grid = true;
+      } else if (preview->view == "tracking") {
+        status.page = RiftHomePage::Tracking;
+        status.connected_hands = 2;
+        status.tracked_hands = 2;
+        status.position_tracked = true;
+      } else if (preview->view.starts_with("desktop")) {
+        status.page = RiftHomePage::Desktop;
+        if (preview->view == "desktop-access") status.desktop_state = DesktopState::ScreenPermission;
+        else {
+          status.desktop_state = DesktopState::Live;
+          status.desktop_control = true;
+          if (preview->view == "desktop-options") {
+            status.desktop_view.zoom = 150;
+            status.desktop_options = true;
+          } else if (preview->view == "desktop-borderless") {
+            status.desktop_view = {125, 125, false};
+          }
+          MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB
+                                                                                         width:160 height:100 mipmapped:NO];
+          descriptor.storageMode = MTLStorageModeShared;
+          test_desktop = [device_ newTextureWithDescriptor:descriptor];
+          if (!test_desktop) return false;
+          std::vector<uint32_t> pixels(160 * 100);
+          for (int y = 0; y < 100; ++y)
+            for (int x = 0; x < 160; ++x)
+              pixels[y * 160 + x] = y < 7 ? 0xff262626u : x < 80 ? 0xff4a5276u : 0xff2e3b52u;
+          [test_desktop replaceRegion:MTLRegionMake2D(0, 0, 160, 100) mipmapLevel:0 withBytes:pixels.data() bytesPerRow:640];
+        }
+      }
+      status_panel = panel.texture(device_, status);
+      if (!status_panel)
+        return false;
+    }
     setModel(model);
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB
                                                                                   width:width
@@ -2076,16 +2372,44 @@ public:
     pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLCommandBuffer> cmd = [queue_ commandBuffer];
+    HomeUniforms home{};
+    const float yaw = preview ? preview->yaw_degrees * 0.017453293f : 0;
+    const mvr_quat head_rotation = quatAxisAngle({0, 1, 0}, yaw);
+    setHomeView(home, head_rotation, {}, status_panel ? 0.0635f : 0);
+    setHomePanel(home, status_panel, true, home_sky_ != nil);
+    if (status_panel) home.surface[0] = riftHomeSurfaceWidth(status.page, status.desktop_view.size);
+    if (test_desktop) {
+      setDesktopView(home, riftDesktopImageRect(1.6, status.desktop_options),
+                     riftDesktopCrop(status.desktop_view.zoom, {0.5, 0.5}));
+      home.cursor[0] = 0.6;
+      home.cursor[1] = 0.5;
+      home.cursor[2] = 1;
+    }
+    home.test_scene = status.grid || (!passthrough && !status_panel);
+    id<MTLTexture> models = nil;
+    if (preview && (preview->view == "touch" || preview->view == "hands")) {
+      mvr_controller_state hands[2]{};
+      for (int hand = 0; hand < 2; ++hand) {
+        auto &c = hands[hand];
+        c.flags = MVR_CONTROLLER_POSE_VALID | MVR_CONTROLLER_CONNECTED;
+        c.aim = {quatAxisAngle({0, 1, 0}, hand == 0 ? -0.08f : 0.12f),
+                 {hand == 0 ? -0.24f : 0.24f, -0.25f, -0.48f}};
+        c.grip = poseMul(c.aim, mvr_pose{mvr_quat{0.5f, 0, 0, 0.8660254f}, {0, -0.030f, 0.095f}});
+        c.trigger = hand == 0 ? 0.24f : 0.0f;
+        c.squeeze = hand == 0 ? 0.65f : 0.0f;
+      }
+      setHomeAim(home, hands);
+      models = drawHomeModels(touch_models_.get(), cmd, home, head_rotation, hands, preview->view == "hands");
+      if (preview->view == "touch" && !models) return false;
+    }
     id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:pass];
     [enc setRenderPipelineState:scene_pipeline_];
-    [enc setFragmentTexture:blank_ atIndex:0];
-    [enc setFragmentTexture:blank_ atIndex:1];
+    [enc setFragmentTexture:(status_panel ?: blank_) atIndex:0];
+    [enc setFragmentTexture:(test_desktop ?: blank_) atIndex:1];
     [enc setFragmentTexture:(camera ?: blank_) atIndex:2];
+    [enc setFragmentTexture:(home_sky_ ?: blank_) atIndex:3];
+    [enc setFragmentTexture:(models ?: blank_) atIndex:4];
     [enc setFragmentSamplerState:sampler_ atIndex:0];
-    HomeUniforms home{};
-    const float columns[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
-    std::memcpy(home.columns, columns, sizeof(columns));
-    home.test_scene = passthrough ? 0 : 1;
     if (passthrough) {
       home.passthrough[0] = 1;
       home.passthrough[1] = kPassthroughHalfFovTan;
@@ -2112,7 +2436,41 @@ public:
   }
 
 private:
-  bool setUpGpu() {
+  id<MTLTexture> bakeHomeSky(id<MTLLibrary> library) {
+    NSError *error = nil;
+    id<MTLFunction> shader = [library newFunctionWithName:@"bake_macrift_sky"];
+    id<MTLComputePipelineState> pipeline = [device_ newComputePipelineStateWithFunction:shader error:&error];
+    if (!pipeline) {
+      logInfo("rift: galaxy pipeline failed: %s", error.localizedDescription.UTF8String);
+      return nil;
+    }
+    const NSUInteger width = 3072, height = 1536;
+    MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+        width:width height:height mipmapped:NO];
+    descriptor.storageMode = MTLStorageModePrivate;
+    descriptor.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> sky = [device_ newTextureWithDescriptor:descriptor];
+    if (!sky)
+      return nil;
+    sky.label = @"MacRiftVR galaxy";
+    id<MTLCommandBuffer> command = [queue_ commandBuffer];
+    id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+    [encoder setComputePipelineState:pipeline];
+    [encoder setTexture:sky atIndex:0];
+    const NSUInteger row = pipeline.threadExecutionWidth;
+    [encoder dispatchThreads:MTLSizeMake(width, height, 1)
+        threadsPerThreadgroup:MTLSizeMake(row, pipeline.maxTotalThreadsPerThreadgroup / row, 1)];
+    [encoder endEncoding];
+    [command commit];
+    [command waitUntilCompleted];
+    if (command.status != MTLCommandBufferStatusCompleted) {
+      logInfo("rift: galaxy render failed: %s", command.error.localizedDescription.UTF8String);
+      return nil;
+    }
+    return sky;
+  }
+
+  bool setUpGpu(const std::string &home_assets) {
     device_ = MTLCreateSystemDefaultDevice();
     if (!device_) {
       logInfo("rift: no Metal device");
@@ -2138,6 +2496,12 @@ private:
     if (!pipeline_ || !scene_pipeline_) {
       logInfo("rift: pipeline failed: %s", error.localizedDescription.UTF8String);
       return false;
+    }
+    if (!home_assets.empty()) {
+      home_sky_ = bakeHomeSky(library);
+      touch_models_ = std::make_unique<RiftTouchModels>(device_, library, home_assets);
+      if (!touch_models_->ready())
+        logInfo("rift: the CV1 Touch model assets are unavailable");
     }
     MTLSamplerDescriptor *sampler = [MTLSamplerDescriptor new];
     sampler.minFilter = MTLSamplerMinMagFilterLinear;
@@ -2168,6 +2532,8 @@ public:
       hid_thread_.join();
     if (scene_thread_.joinable())
       scene_thread_.join();
+    closeDesktop();
+    desktop_.reset();
     window_capture_.reset();
     {
       std::lock_guard<std::mutex> lock(frame_mutex_);
@@ -2196,6 +2562,11 @@ public:
     info.eye_height = options_.eye_height ? options_.eye_height : m.eye_height;
     info.refresh_hz = m.refresh_hz;
     info.ipd = ipd();
+    {
+      std::lock_guard<std::mutex> lock(fusion_mutex_);
+      info.play_area_width = room_aligned_ ? room_.width : 0;
+      info.play_area_depth = room_aligned_ ? room_.depth : 0;
+    }
     info.fov[0] = m.fov[0];
     info.fov[1] = m.fov[1];
     std::snprintf(info.system_name, sizeof(info.system_name), "%s", m.name.c_str());
@@ -2281,7 +2652,222 @@ public:
   void sendVideoConfig(Codec, const uint8_t *, size_t) override {}
   void sendFrame(const FrameInfo &, const uint8_t *, size_t) override {}
 
+  HeadsetDisplay headsetDisplay() const override {
+    std::lock_guard<std::mutex> lock(display_mode_mutex_);
+    return active_display_mode_;
+  }
+
+  void recenter() override {
+    std::lock_guard<std::mutex> lock(fusion_mutex_);
+    if (fusion_ready_) {
+      room_aligned_ = false;
+      recenterLocked(nowNs());
+    }
+  }
+
+  CalibrationStatus calibrationStatus() override {
+    CalibrationStatus status;
+    status.grid = calibration_grid_;
+    status.slider_ipd = ipd_m_;
+    {
+      std::lock_guard<std::mutex> lock(fusion_mutex_);
+      status.room_aligned = room_aligned_;
+      SensorPose pose{};
+      status.position_tracked = hid_open_ && headTracked(pose) && pose.position_tracked;
+    }
+    mvr_tracking_reference refs[MVR_MAX_TRACKING_REFERENCES]{};
+    const uint32_t count = trackingReferences(refs);
+    for (uint32_t index = 0; index < count; ++index) {
+      auto &sensor = status.sensors.emplace_back();
+      sensor.reference = refs[index];
+      sensors_.fillHealth(sensor);
+    }
+    return status;
+  }
+
+  bool captureRoom(const RoomSetup &room) override {
+    if (!options_.cv1_only || !connected() || !validRoomSetup(room) || nowNs() - last_app_frame_ns_ < kShowAppFrameNs)
+      return false;
+    std::lock_guard<std::mutex> lock(fusion_mutex_);
+    SensorPose pose{};
+    if (!headTracked(pose) || !pose.position_tracked)
+      return false;
+    room_ = room;
+    space_.offset.y = room.eye_height;
+    space_.origin = pose.position;
+    space_.heading = quatConj(quatYawOnly(quatMul(yaw_align_, fusion_.rotation())));
+    room_aligned_ = true;
+    ++generation_;
+    touch_.recenter();
+    logInfo("rift: calibrated room at %.2f m eye height", room.eye_height);
+    return true;
+  }
+
+  bool setCalibrationGrid(bool enabled) override {
+    if (!options_.cv1_only || !connected())
+      return false;
+    calibration_grid_ = enabled;
+    return true;
+  }
+
+  bool setHomeHands(bool enabled) override {
+    if (!home_panel_) return false;
+    home_hands_ = enabled;
+    return true;
+  }
+
+  HomeLaunch takeHomeLaunch() override {
+    return home_launch_.exchange(HomeLaunch::None);
+  }
+
+  std::optional<DesktopViewSettings> desktopView() const override {
+    if (!options_.cv1_only || options_.home_assets.empty()) return std::nullopt;
+    return desktop_view_.load();
+  }
+
+  void closeDesktop() {
+    if (home_page_ != RiftHomePage::Desktop) return;
+    desktop_pointer_.suspend();
+    desktop_options_ = false;
+    desktop_center_ = {0.5, 0.5};
+    desktop_pan_ns_ = 0;
+    desktop_pan_hand_ = -1;
+    desktop_->close();
+    home_input_.suspend();
+    home_page_ = RiftHomePage::Welcome;
+  }
+
+  void adjustDesktopView(RiftHomeAction action) {
+    auto view = desktop_view_.load();
+    using View = DesktopViewSettings;
+    switch (action) {
+      case RiftHomeAction::DesktopOptions: desktop_options_ = !desktop_options_; break;
+      case RiftHomeAction::DesktopZoomOut: view.zoom = std::max(View::min_zoom, view.zoom - View::step); break;
+      case RiftHomeAction::DesktopZoomIn: view.zoom = std::min(View::max_zoom, view.zoom + View::step); break;
+      case RiftHomeAction::DesktopSmaller: view.size = std::max(View::min_size, view.size - View::step); break;
+      case RiftHomeAction::DesktopLarger: view.size = std::min(View::max_size, view.size + View::step); break;
+      case RiftHomeAction::DesktopBorder: view.border = !view.border; break;
+      case RiftHomeAction::DesktopReset:
+        view = View{};
+        desktop_center_ = {0.5, 0.5};
+        break;
+      default: return;
+    }
+    desktop_view_ = view;
+    desktop_pointer_.suspend();
+    desktop_pan_ns_ = 0;
+  }
+
+  void selectHomeAction(RiftHomeAction action, CGDirectDisplayID rift_display) {
+    if (home_page_ == RiftHomePage::Lens &&
+        (action == RiftHomeAction::Back || action == RiftHomeAction::Tracking ||
+         (action == RiftHomeAction::OpenDesktop && rift_display != kCGNullDirectDisplay && worn_)))
+      calibration_grid_ = false;
+    switch (action) {
+      case RiftHomeAction::Lens: home_page_ = RiftHomePage::Lens; break;
+      case RiftHomeAction::Tracking: home_page_ = RiftHomePage::Tracking; break;
+      case RiftHomeAction::Back:
+        closeDesktop();
+        home_page_ = RiftHomePage::Welcome;
+        break;
+      case RiftHomeAction::ToggleGrid: calibration_grid_ = !calibration_grid_.load(); break;
+      case RiftHomeAction::TestLeft: haptic(0, 0.22f, 0, 0.65f); break;
+      case RiftHomeAction::TestRight: haptic(1, 0.22f, 0, 0.65f); break;
+      case RiftHomeAction::WebSample:
+      case RiftHomeAction::VideoSample:
+        home_launch_ = action == RiftHomeAction::WebSample ? HomeLaunch::WebSample : HomeLaunch::VideoSample;
+        home_chrome_hint_until_ = nowNs() + 8'000'000'000;
+        break;
+      case RiftHomeAction::None: break;
+      case RiftHomeAction::DesktopOptions:
+      case RiftHomeAction::DesktopZoomOut:
+      case RiftHomeAction::DesktopZoomIn:
+      case RiftHomeAction::DesktopSmaller:
+      case RiftHomeAction::DesktopLarger:
+      case RiftHomeAction::DesktopBorder:
+      case RiftHomeAction::DesktopReset:
+        adjustDesktopView(action);
+        break;
+      case RiftHomeAction::OpenDesktop:
+      case RiftHomeAction::RetryDesktop:
+        if (rift_display != kCGNullDirectDisplay && worn_) {
+          home_page_ = RiftHomePage::Desktop;
+          desktop_pointer_.suspend();
+          desktop_->open(rift_display);
+        }
+        break;
+    }
+  }
+
+  id<MTLTexture> desktopTexture(DesktopPicture &desktop, CGDirectDisplayID rift_display,
+                                const mvr_controller_state (&hands)[2], RiftHomeStatus &status,
+                                HomeUniforms &home) {
+    id<MTLTexture> texture = nil;
+    if (desktop.buffer && desktop.display != rift_display && CGDisplayMirrorsDisplay(rift_display) != desktop.display &&
+        CGDisplayMirrorsDisplay(desktop.display) != rift_display && CGDisplayIsActive(desktop.display) &&
+        CGRectEqualToRect(CGDisplayBounds(desktop.display), desktop.display_bounds))
+      texture = textureFor(desktop.buffer);
+    if (!texture) {
+      desktop_pointer_.suspend();
+      desktop_pan_ns_ = 0;
+      desktop_pan_hand_ = -1;
+      if (status.desktop_state == DesktopState::Live) {
+        desktop_->close(DesktopState::Interrupted);
+        status.desktop_state = DesktopState::Interrupted;
+      }
+      return nil;
+    }
+
+    const CGRect image = riftDesktopImageRect(static_cast<double>(texture.width) / texture.height, status.desktop_options);
+    const int64_t now = nowNs();
+    std::optional<DesktopPoint> points[2], menu_points[2];
+    bool can_pan[2]{};
+    for (int i = 0; i < 2; ++i) {
+      menu_points[i] = riftHomeRay(hands[i], RiftHomePage::Desktop, status.desktop_view.size);
+      can_pan[i] = worn_ && status.desktop_view.zoom > DesktopViewSettings::min_zoom && hands[i].squeeze >= 0.65f &&
+          menu_points[i] && CGRectContainsPoint(image, CGPointMake(menu_points[i]->u, menu_points[i]->v));
+    }
+    const int pan_hand = desktop_pan_hand_ >= 0 && can_pan[desktop_pan_hand_] ? desktop_pan_hand_
+        : can_pan[1] ? 1 : can_pan[0] ? 0 : -1;
+    if (pan_hand >= 0 && pan_hand == desktop_pan_hand_ && desktop_pan_ns_) {
+      const auto axis = [](double value) { return std::copysign(std::max(0.0, std::abs(value) - 0.25), value); };
+      const double step = 0.60 * std::clamp((now - desktop_pan_ns_) / 1e9, 0.0, 0.05);
+      desktop_center_.u += axis(hands[pan_hand].thumbstick_x) * step;
+      desktop_center_.v -= axis(hands[pan_hand].thumbstick_y) * step;
+    }
+    desktop_pan_hand_ = pan_hand;
+    desktop_pan_ns_ = pan_hand >= 0 ? now : 0;
+    const CGRect crop = riftDesktopCrop(status.desktop_view.zoom, desktop_center_);
+    desktop_center_ = {CGRectGetMidX(crop), CGRectGetMidY(crop)};
+    setDesktopView(home, image, crop);
+
+    if (now >= desktop_access_check_) {
+      desktop_control_ = CGPreflightPostEventAccess();
+      desktop_access_check_ = now + 750'000'000;
+    }
+    status.desktop_control = desktop_control_;
+    if (!desktop_control_ || !worn_ || pan_hand >= 0) {
+      desktop_pointer_.suspend();
+      return texture;
+    }
+    for (int i = 0; i < 2; ++i)
+      if (menu_points[i]) points[i] = riftDesktopPoint(image, crop, *menu_points[i]);
+    if (auto hand = desktop_pointer_.update(desktop.display_bounds, points, hands, now)) {
+      home.cursor[0] = menu_points[*hand]->u;
+      home.cursor[1] = menu_points[*hand]->v;
+      home.cursor[2] = 1;
+    }
+    return texture;
+  }
+
+  void endWebPresentation() override {
+    std::lock_guard<std::mutex> lock(frame_mutex_);
+    if (frame_is_web_)
+      last_app_frame_ns_ = 0;
+  }
+
   void displayFrame(const FrameInfo &frame, CVPixelBufferRef composed) override {
+    std::lock_guard<std::mutex> presentation(presentation_mutex_);
     if (!composed)
       return;
     IOSurfaceRef surface = CVPixelBufferGetIOSurface(composed);
@@ -2305,6 +2891,7 @@ public:
         CVPixelBufferRelease(frame_buffer_);
       frame_buffer_ = composed;
       frame_texture_ = texture;
+      frame_is_web_ = frame.from_web;
       frame_orientation_ = frame.has_orientation ? frame.head_orientation : mvr_quat{0, 0, 0, 0};
       ++frame_seq_;
       // the application's frame interval, smoothed, for pacing (sceneThread)
@@ -2343,7 +2930,8 @@ private:
   // below its origin.
   void present(CAMetalLayer *layer, id<MTLTexture> texture, const mvr_quat *rotation, CVPixelBufferRef keep,
                id<MTLTexture> window = nil, mvr_vec3 home_head = {}, const TrackingSpace &home_space = {},
-               id<MTLTexture> camera = nil, bool camera_stereo = false) {
+               id<MTLTexture> camera = nil, bool camera_stereo = false, bool position_tracked = false,
+               CGDirectDisplayID rift_display = kCGNullDirectDisplay) {
     std::lock_guard<std::mutex> draw(draw_mutex_);
     id<CAMetalDrawable> drawable = [layer nextDrawable];
     if (!drawable)
@@ -2355,76 +2943,98 @@ private:
     pass.colorAttachments[0].loadAction = MTLLoadActionClear;
     pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-    id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:pass];
-    if (texture) {
-      [enc setRenderPipelineState:pipeline_];
-      [enc setFragmentTexture:texture atIndex:0];
-      [enc setFragmentSamplerState:sampler_ atIndex:0];
-    } else {
-      [enc setRenderPipelineState:scene_pipeline_];
-      [enc setFragmentTexture:(logo_ ?: blank_) atIndex:0];
-      [enc setFragmentTexture:(window ?: blank_) atIndex:1];
-      [enc setFragmentTexture:(camera ?: blank_) atIndex:2];
-      [enc setFragmentSamplerState:sampler_ atIndex:0];
-    }
-    // the rotation's columns: for the frame, the head now to the head it was rendered for; for the home, head to world
     const mvr_quat q = rotation ? *rotation : quatIdentity();
-    const mvr_vec3 x = quatRotate(q, {1, 0, 0}), y = quatRotate(q, {0, 1, 0}), z = quatRotate(q, {0, 0, 1});
     HomeUniforms home{};
-    const float columns[3][4] = {{x.x, x.y, x.z, 0}, {y.x, y.y, y.z, 0}, {z.x, z.y, z.z, 0}};
-    std::memcpy(home.columns, columns, sizeof(columns));
+    setHomeView(home, q, home_head, texture ? 0 : ipd());
+    id<MTLTexture> status_panel = nil;
+    id<MTLTexture> models = nil;
+    CVPixelBufferRef desktop_buffer = nullptr;
     if (!texture) {
-      const float half_ipd = ipd() * 0.5f;
-      for (int eye = 0; eye < 2; ++eye) {
-        const mvr_vec3 e = quatRotate(q, {eye == 0 ? -half_ipd : half_ipd, 0, 0});
-        home.eye[eye][0] = home_head.x + e.x;
-        home.eye[eye][1] = home_head.y + e.y;
-        home.eye[eye][2] = home_head.z + e.z;
-      }
-      if (window && window.width) {
-        home.window[0] = 1;
-        home.window[1] = static_cast<float>(window.height) / window.width;
-      }
-      if (logo_) {
-        home.logo[0] = 1;
-        home.logo[1] = static_cast<float>(logo_.height) / logo_.width;
-      }
-      home.test_scene = options_.test_scene ? 1 : 0;
-      if (camera) {
-        home.passthrough[0] = 1;
-        home.passthrough[1] = kPassthroughHalfFovTan;
-        home.passthrough[2] = camera_stereo ? 1 : 0;
-      }
-      // the controllers, where the server places them, seen from the head
-      mvr_controller_state hands[2];
+      mvr_controller_state hands[2]{};
       const mvr_pose body{quatYawOnly(q), home_head};
       if (DirectBackend *backend = backend_.load())
         direct_controllers_.fill(hands, body, home_space, nowNs(), backend);
       else
         touch_.fill(hands, body, home_space, nowNs());
-      for (int hand = 0; hand < 2; ++hand) {
-        if (!(hands[hand].flags & MVR_CONTROLLER_POSE_VALID))
-          continue;
-        // the aim pose is the controller's own frame, which the model is built in
-        const mvr_controller_state &c = hands[hand];
-        const mvr_pose &aim = c.aim;
-        const mvr_vec3 ax = quatRotate(aim.orientation, {1, 0, 0}), ay = quatRotate(aim.orientation, {0, 1, 0});
-        const mvr_vec3 az = quatRotate(aim.orientation, {0, 0, 1});
-        const float values[6][4] = {{aim.position.x, aim.position.y, aim.position.z, 0},
-                                    {ax.x, ax.y, ax.z, 0},
-                                    {ay.x, ay.y, ay.z, 0},
-                                    {az.x, az.y, az.z, 0},
-                                    {c.thumbstick_x, c.thumbstick_y, c.trigger, c.squeeze},
-                                    {static_cast<float>(c.buttons), static_cast<float>(c.touches), 1,
-                                     hand == 0 ? -1.0f : 1.0f}};
-        std::memcpy(home.hand_pos[hand], values[0], sizeof(values[0]));
-        std::memcpy(home.hand_x[hand], values[1], sizeof(values[1]));
-        std::memcpy(home.hand_y[hand], values[2], sizeof(values[2]));
-        std::memcpy(home.hand_z[hand], values[3], sizeof(values[3]));
-        std::memcpy(home.hand_in0[hand], values[4], sizeof(values[4]));
-        std::memcpy(home.hand_in1[hand], values[5], sizeof(values[5]));
+      if (home_panel_) {
+        const auto mode = headsetDisplay();
+        const unsigned connected = unsigned(bool(hands[0].flags & MVR_CONTROLLER_CONNECTED)) |
+                                   (unsigned(bool(hands[1].flags & MVR_CONTROLLER_CONNECTED)) << 1);
+        const unsigned tracked = unsigned(bool(hands[0].flags & MVR_CONTROLLER_POSE_VALID)) |
+                                 (unsigned(bool(hands[1].flags & MVR_CONTROLLER_POSE_VALID)) << 1);
+        RiftHomeStatus status{mode.width, mode.height, static_cast<int>(std::lround(mode.hz)),
+                              static_cast<int>(std::lround(ipd() * 10000)),
+                              static_cast<int>(std::lround(ipd_m_.load() * 10000)),
+                              position_tracked, connected, tracked, calibration_grid_, home_page_};
+        DesktopPicture desktop;
+        if (status.page == RiftHomePage::Desktop) {
+          desktop = desktop_->picture();
+          status.desktop_state = desktop.state;
+        }
+        status.desktop_view = desktop_view_.load();
+        status.desktop_options = desktop_options_;
+        const auto selection = home_input_.update(status, hands);
+        selectHomeAction(selection.pressed, rift_display);
+        const auto current_view = desktop_view_.load();
+        if (home_page_ == status.page && status.desktop_view.size == current_view.size &&
+            selection.pressed != RiftHomeAction::RetryDesktop) {
+          status.hover = selection.hover;
+          home.cursor[0] = selection.u;
+          home.cursor[1] = selection.v;
+          home.cursor[2] = selection.pointing ? 1 : 0;
+        }
+        status.page = home_page_;
+        status.desktop_view = current_view;
+        status.desktop_options = desktop_options_;
+        status.grid = calibration_grid_;
+        status.continue_in_chrome = nowNs() < home_chrome_hint_until_;
+        if (status.page == RiftHomePage::Desktop) {
+          window = nil;
+          if (selection.pressed == RiftHomeAction::RetryDesktop || selection.pressed == RiftHomeAction::OpenDesktop)
+            status.desktop_state = DesktopState::Connecting;
+          else {
+            window = desktopTexture(desktop, rift_display, hands, status, home);
+            if (window) {
+              desktop_buffer = desktop.buffer;
+              desktop.buffer = nullptr;
+            }
+          }
+        }
+        if (desktop.buffer) CVPixelBufferRelease(desktop.buffer);
+        status_panel = home_panel_->texture(device_, status);
       }
+      setHomePanel(home, status_panel ?: logo_, status_panel != nil, home_sky_ != nil);
+      if (status_panel) home.surface[0] = riftHomeSurfaceWidth(home_page_, desktop_view_.load().size);
+      setHomeAim(home, hands);
+      if (status_panel) models = drawHomeModels(touch_models_.get(), cmd, home, q, hands, home_hands_);
+      home.test_scene = calibration_grid_ && home_page_ != RiftHomePage::Desktop ? 1 : 0;
+      if (window && home_page_ != RiftHomePage::Desktop) {
+        home.window[0] = 1;
+        home.window[1] = static_cast<float>(window.height) / window.width;
+      }
+      if (camera) {
+        home.passthrough[0] = 1;
+        home.passthrough[1] = kPassthroughHalfFovTan;
+        home.passthrough[2] = camera_stereo ? 1 : 0;
+      }
+    } else {
+      home_input_.suspend();
+      closeDesktop();
     }
+    id<MTLTexture> home_texture = status_panel ?: logo_;
+    id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:pass];
+    if (texture) {
+      [enc setRenderPipelineState:pipeline_];
+      [enc setFragmentTexture:texture atIndex:0];
+    } else {
+      [enc setRenderPipelineState:scene_pipeline_];
+      [enc setFragmentTexture:(home_texture ?: blank_) atIndex:0];
+      [enc setFragmentTexture:(window ?: blank_) atIndex:1];
+      [enc setFragmentTexture:(camera ?: blank_) atIndex:2];
+      [enc setFragmentTexture:(home_sky_ ?: blank_) atIndex:3];
+      [enc setFragmentTexture:(models ?: blank_) atIndex:4];
+    }
+    [enc setFragmentSamplerState:sampler_ atIndex:0];
     [enc setFragmentBytes:&home length:sizeof(home) atIndex:1];
     const DirectModel m = model();
     for (uint32_t eye = 0; eye < 2; ++eye) {
@@ -2441,6 +3051,8 @@ private:
       CVPixelBufferRetain(keep);
       [cmd addCompletedHandler:^(id<MTLCommandBuffer>) { CVPixelBufferRelease(keep); }];
     }
+    if (desktop_buffer)
+      [cmd addCompletedHandler:^(id<MTLCommandBuffer>) { CVPixelBufferRelease(desktop_buffer); }];
     [cmd addCompletedHandler:^(id<MTLCommandBuffer> done) {
       if (done.status == MTLCommandBufferStatusError) {
         if (!gpu_error_logged_.exchange(true))
@@ -2455,6 +3067,7 @@ private:
     ++presented_;
     // SIGUSR1 while the home shows: the same picture once more into a texture, written as a PNG, to see what the
     // headset shows without wearing it (the picture is as the panel gets it, before the lenses)
+    if (!texture && home_page_ == RiftHomePage::Desktop) g_snapshot_requested = 0;
     if (!texture && g_snapshot_requested) {
       g_snapshot_requested = 0;
       MTLTextureDescriptor *td =
@@ -2472,9 +3085,11 @@ private:
       id<MTLCommandBuffer> copy_cmd = [queue_ commandBuffer];
       id<MTLRenderCommandEncoder> ce = [copy_cmd renderCommandEncoderWithDescriptor:copy_pass];
       [ce setRenderPipelineState:scene_pipeline_];
-      [ce setFragmentTexture:(logo_ ?: blank_) atIndex:0];
+      [ce setFragmentTexture:(home_texture ?: blank_) atIndex:0];
       [ce setFragmentTexture:(window ?: blank_) atIndex:1];
       [ce setFragmentTexture:(camera ?: blank_) atIndex:2];
+      [ce setFragmentTexture:(home_sky_ ?: blank_) atIndex:3];
+      [ce setFragmentTexture:(models ?: blank_) atIndex:4];
       [ce setFragmentSamplerState:sampler_ atIndex:0];
       [ce setFragmentBytes:&home length:sizeof(home) atIndex:1];
       for (uint32_t eye = 0; eye < 2; ++eye) {
@@ -2536,10 +3151,13 @@ private:
   void sceneThread() {
     while (running_) {
       CAMetalLayer *layer = nil;
+      CGDirectDisplayID rift_display;
       {
         std::lock_guard<std::mutex> lock(layer_mutex_);
         layer = layer_;
+        rift_display = layer_display_;
       }
+      if (!layer || !worn_ || !hid_open_ || !fusion_ready_) closeDesktop();
       if (!layer || !fusion_ready_) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
         continue;
@@ -2607,7 +3225,8 @@ private:
           CameraPassthrough *cameras = passthrough_.load();
           CVPixelBufferRef room = cameras ? cameras->latest() : nullptr;
           id<MTLTexture> camera = room ? textureFor(room) : nil;
-          present(layer, nil, &q, captured, window, home_head, home_space, camera, cameras && cameras->stereo());
+          present(layer, nil, &q, captured, window, home_head, home_space, camera, cameras && cameras->stereo(),
+                  head.position_tracked, rift_display);
           if (room)
             CVPixelBufferRelease(room);
           if (captured)
@@ -2764,7 +3383,8 @@ private:
   }
 
   void directControllerInput(int hand, const DirectControllerInput &input, int64_t time_ns) override {
-    direct_controllers_.input(hand, input, time_ns);
+    if (direct_controllers_.input(hand, input, time_ns) && hand == 1 && model().headset == MVR_HEADSET_RIFT_S)
+      recenter();
   }
 
   void directControllerGrip(int hand, const mvr_pose &grip, const mvr_pose &aim) override {
@@ -2860,6 +3480,7 @@ private:
   struct Head {
     mvr_quat orientation = quatIdentity();
     mvr_vec3 position{}, linear_velocity{}, angular_velocity{};
+    bool position_tracked = false;
   };
 
   // The head at `time_ns` in the application's space; fusion_mutex_ is held. Its rotation and position are the
@@ -2869,7 +3490,7 @@ private:
     const mvr_quat turn = fusion_.ahead(time_ns, nullptr);
     const mvr_quat own = fusion_.rotation();
     mvr_vec3 raw_position = space_.origin, raw_velocity{};
-    SensorPose tracked;
+    SensorPose tracked{};
     if (headTracked(tracked)) {
       // The head's rotation stays this driver's own, from the IMU, which is smooth; the tracker's takes in every
       // camera fix and shakes as the head turns. Its heading is turned to the tracker's, and pulled along slowly
@@ -2909,6 +3530,7 @@ private:
     Head head;
     head.orientation = quatNormalize(quatMul(space_.heading, quatMul(yaw_align_, quatMul(own, turn))));
     head.position = space_.toApp(raw_position);
+    head.position_tracked = head_seen_ && tracked.position_tracked;
     head.linear_velocity = quatRotate(space_.heading, raw_velocity);
     head.angular_velocity = quatRotate(head.orientation, fusion_.gyro());
     return head;
@@ -3127,7 +3749,7 @@ private:
   // After new samples of the head: what the headset faces as it starts, and again each time it is put on, is
   // straight ahead. fusion_mutex_ is held.
   void settleLocked(int64_t now_ns, bool put_on) {
-    if ((!fusion_ready_ || put_on) && fusion_.ready()) {
+    if ((!fusion_ready_ || (put_on && !room_aligned_)) && fusion_.ready()) {
       recenterLocked(now_ns);
       if (!fusion_ready_)
         logInfo("%s: tracking head rotation", name());
@@ -3149,6 +3771,11 @@ private:
       LighthouseOptions lighthouse;
       lighthouse.pro2_mode = options_.pro2_mode;
       runBackend(makeLighthouseBackend(lighthouse));
+      return;
+    }
+    if (options_.cv1_only) {
+      setModel(cv1Model());
+      cv1Thread();
       return;
     }
     bool told = false;
@@ -3301,9 +3928,8 @@ private:
         while (running_ && hid_open_) {
           touch_.service(nowNs());
           if (touch_.takeRecenterRequest()) {
-            // the remote's Oculus button: straight ahead is where the headset faces now
-            std::lock_guard<std::mutex> lock(fusion_mutex_);
-            recenterLocked(nowNs());
+            // the remote's or right Touch controller's Oculus button: straight ahead is where the headset faces now
+            recenter();
           }
           std::this_thread::sleep_for(std::chrono::milliseconds(4));
         }
@@ -3530,10 +4156,23 @@ private:
     {
       std::lock_guard<std::mutex> lock(layer_mutex_);
       layer_ = layer;
+      layer_display_ = display;
+    }
+    CGDisplayModeRef screen_mode = CGDisplayCopyDisplayMode(display);
+    const HeadsetDisplay active{
+        static_cast<uint32_t>(screen_mode ? CGDisplayModeGetPixelWidth(screen_mode) : layer.drawableSize.width),
+        static_cast<uint32_t>(screen_mode ? CGDisplayModeGetPixelHeight(screen_mode) : layer.drawableSize.height),
+        screen_mode ? CGDisplayModeGetRefreshRate(screen_mode) : 0};
+    if (screen_mode)
+      CGDisplayModeRelease(screen_mode);
+    {
+      std::lock_guard<std::mutex> lock(display_mode_mutex_);
+      active_display_mode_ = active;
     }
     layer_ready_ = true;
     ++generation_;
-    logInfo("rift: drawing on the headset's display, %.0fx%.0f", layer.drawableSize.width, layer.drawableSize.height);
+    logInfo("rift: drawing on the headset's display, %ux%u (reported rate %.2f Hz)",
+            active.width, active.height, active.hz);
   }
 
   // The refresh rate asked for (--refresh), if the display has a mode of its size at it; then the rate the display
@@ -3579,8 +4218,13 @@ private:
   void closeWindow() {
     layer_ready_ = false;
     {
+      std::lock_guard<std::mutex> lock(display_mode_mutex_);
+      active_display_mode_ = {};
+    }
+    {
       std::lock_guard<std::mutex> lock(layer_mutex_);
       layer_ = nil;
+      layer_display_ = kCGNullDirectDisplay;
     }
     [window_ orderOut:nil];
     window_ = nil;
@@ -3617,8 +4261,27 @@ private:
   id<MTLRenderPipelineState> scene_pipeline_ = nil;
   std::mutex draw_mutex_;
   std::thread scene_thread_;
+  std::mutex presentation_mutex_;
+  bool frame_is_web_ = false; // guarded by frame_mutex_
   std::atomic<int64_t> last_app_frame_ns_{0};
   id<MTLSamplerState> sampler_ = nil;
+  std::unique_ptr<RiftHomePanel> home_panel_;
+  std::unique_ptr<RiftTouchModels> touch_models_;
+  RiftHomeInput home_input_;
+  std::unique_ptr<RiftDesktopCapture> desktop_;
+  RiftDesktopPointer desktop_pointer_;
+  std::atomic<DesktopViewSettings> desktop_view_{DesktopViewSettings{}};
+  bool desktop_options_ = false;
+  DesktopPoint desktop_center_{0.5, 0.5};
+  int desktop_pan_hand_ = -1;
+  int64_t desktop_pan_ns_ = 0;
+  int64_t desktop_access_check_ = 0;
+  bool desktop_control_ = false;
+  RiftHomePage home_page_ = RiftHomePage::Welcome;
+  int64_t home_chrome_hint_until_ = 0;
+  std::atomic<bool> home_hands_{false};
+  std::atomic<HomeLaunch> home_launch_{HomeLaunch::None};
+  id<MTLTexture> home_sky_ = nil;
   id<MTLTexture> logo_ = nil;  // the home's logo, if there is one
   id<MTLTexture> blank_ = nil; // bound where there is nothing to show
   std::unique_ptr<WindowCapture> window_capture_;
@@ -3650,7 +4313,7 @@ private:
   IOHIDDeviceRef hid_ = nullptr;
   std::atomic<bool> hid_open_{false};
   std::atomic<float> ipd_m_{0.0f};
-  bool worn_ = false;
+  std::atomic<bool> worn_{false};
   std::atomic<uint64_t> input_reports_{0}, imu_reports_{0};
   std::atomic<uint32_t> last_input_id_{0};
   std::atomic<int> last_input_length_{0};
@@ -3661,6 +4324,9 @@ private:
   std::atomic<bool> fusion_ready_{false};
   // fusion_mutex_: where the tracking space sits in the application's, and whether the head is the sensors'
   TrackingSpace space_;
+  RoomSetup room_; // guarded by fusion_mutex_
+  bool room_aligned_ = false;
+  std::atomic<bool> calibration_grid_{false};
   bool head_on_sensors_ = false; // the head's rotation comes from the sensors' tracker
   bool head_seen_ = false;       // a sensor has seen the headset, so its position means something
   mvr_quat yaw_align_ = quatIdentity(); // the turn about +y from the IMU's heading to the tracker's
@@ -3670,11 +4336,14 @@ private:
   std::atomic<uint64_t> generation_{1};
   std::atomic<uint64_t> sample_{0};
 
+  mutable std::mutex display_mode_mutex_;
+  HeadsetDisplay active_display_mode_;
   CGDirectDisplayID display_ = kCGNullDirectDisplay;
   NSWindow *window_ = nil;
   id screen_observer_ = nil;
   std::mutex layer_mutex_;
   CAMetalLayer *layer_ = nil;
+  CGDirectDisplayID layer_display_ = kCGNullDirectDisplay;
   std::atomic<bool> layer_ready_{false};
 
   std::atomic<uint64_t> presented_{0};
@@ -3691,11 +4360,11 @@ private:
 std::unique_ptr<Driver> makeRiftDriver(const RiftOptions &options) { return std::make_unique<RiftDriver>(options); }
 
 bool drawTestPanel(const DirectModel &model, uint32_t width, uint32_t height, std::vector<uint8_t> &bgra,
-                   bool passthrough) {
+                   bool passthrough, const HomePanelPreview *preview) {
   RiftOptions options;
   options.test_scene = true;
   RiftDriver driver(options);
-  return driver.drawTestPanel(model, width, height, bgra, passthrough);
+  return driver.drawTestPanel(model, width, height, bgra, passthrough, preview);
 }
 
 DirectModel riftCv1Model() { return cv1Model(); }

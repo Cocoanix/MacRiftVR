@@ -1,3 +1,4 @@
+#include <time.h>
 // See rift_tracking.h. OpenHMD's tracker is included here as source rather than linked, because whether a device
 // is seen by a sensor is in its private state.
 #include "rift-tracker.c"
@@ -67,12 +68,63 @@ static pthread_mutex_t offsets_lock = PTHREAD_MUTEX_INITIALIZER;
 static double offsets_sum, offsets_sq, offsets_min = 1e9, offsets_max = -1e9;
 static uint64_t offsets_count, offsets_unmatched;
 
+#define MAX_SENSOR_HEALTH 4
+struct sensor_health {
+	char serial[32];
+	uint64_t frames;
+	uint64_t last_frame_ns;
+	uint64_t last_headset_ns;
+};
+static struct sensor_health sensor_health[MAX_SENSOR_HEALTH];
+
+static uint64_t monotonic_ns(void)
+{
+	struct timespec time;
+	clock_gettime(CLOCK_MONOTONIC, &time);
+	return (uint64_t) time.tv_sec * 1000000000 + time.tv_nsec;
+}
+
+/* offsets_lock is held. The tracker numbers cameras independently of frame arrival order. */
+static struct sensor_health *health_for(const char *serial, bool create)
+{
+	for (int i = 0; i < MAX_SENSOR_HEALTH; ++i) {
+		if (sensor_health[i].serial[0] && strcmp(sensor_health[i].serial, serial) == 0)
+			return &sensor_health[i];
+		if (create && !sensor_health[i].serial[0]) {
+			snprintf(sensor_health[i].serial, sizeof(sensor_health[i].serial), "%s", serial);
+			return &sensor_health[i];
+		}
+	}
+	return NULL;
+}
+
+mvr_rift_sensor_health mvr_rift_tracker_sensor_health(const char *serial)
+{
+	mvr_rift_sensor_health result = {0};
+	pthread_mutex_lock(&offsets_lock);
+	const struct sensor_health *sensor = health_for(serial, false);
+	if (sensor) {
+		const uint64_t now = monotonic_ns();
+		result.frames = sensor->frames;
+		result.streaming = sensor->last_frame_ns && now - sensor->last_frame_ns < 1000000000;
+		result.sees_headset = sensor->last_headset_ns && now - sensor->last_headset_ns < 750000000;
+	}
+	pthread_mutex_unlock(&offsets_lock);
+	return result;
+}
+
+
 bool metalvr_frame_captured(rift_tracker_ctx *ctx, uint64_t local_ts, uint64_t frame_start_local_ts,
 		rift_tracker_exposure_info *out_info, const char *source)
 {
 	const bool matched = rift_tracker_frame_captured(ctx, local_ts, frame_start_local_ts, out_info, source);
 	const double paired = matched ? ((int64_t) frame_start_local_ts - (int64_t) out_info->local_ts) / 1e6 : 1e9;
 	pthread_mutex_lock(&offsets_lock);
+	struct sensor_health *sensor = health_for(source, true);
+	if (sensor) {
+		sensor->last_frame_ns = monotonic_ns();
+		++sensor->frames;
+	}
 	/* METALVR_RIFT_TIMING names a file that gets a line per picture: the sensor, when it started to arrive, whether
 	 * it was paired, the exposure it was paired with (its count, its local time), and the offset in ms */
 	static FILE *timing;
@@ -174,6 +226,11 @@ bool metalvr_model_pose_update(rift_tracked_device *dev, uint64_t local_ts, uint
 	static FILE *observations;
 	static bool checked;
 	pthread_mutex_lock(&offsets_lock);
+	if (taken && dev->id == MVR_RIFT_HMD) {
+		struct sensor_health *sensor = health_for(source, true);
+		if (sensor)
+			sensor->last_headset_ns = monotonic_ns();
+	}
 	if (!checked) {
 		checked = true;
 		const char *path = getenv("METALVR_RIFT_OBSERVATIONS");
@@ -268,6 +325,9 @@ mvr_rift_tracker *mvr_rift_tracker_open(const uint8_t radio_id[5])
 			rift_tracker_free(t->tracker);
 		t->tracker = NULL;
 		metalvr_camera_tap_reset();
+		pthread_mutex_lock(&offsets_lock);
+		memset(sensor_health, 0, sizeof(sensor_health));
+		pthread_mutex_unlock(&offsets_lock);
 		ohmd_sleep(0.5);
 	}
 	if (!t->tracker || t->tracker->n_sensors == 0) {
@@ -299,6 +359,9 @@ void mvr_rift_tracker_close(mvr_rift_tracker *t)
 	if (t->tracker)
 		rift_tracker_free(t->tracker);
 	metalvr_camera_tap_reset();
+	pthread_mutex_lock(&offsets_lock);
+	memset(sensor_health, 0, sizeof(sensor_health));
+	pthread_mutex_unlock(&offsets_lock);
 	for (int i = 0; i < MVR_RIFT_DEVICES; i++)
 		free(t->leds[i].points);
 	free(t);
