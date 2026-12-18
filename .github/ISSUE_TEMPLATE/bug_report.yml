@@ -1,5 +1,5 @@
 name: Bug report
-description: Something in MetalVR does not work as documented.
+description: Report a problem with MacRiftVR.
 labels: [bug]
 body:
   - type: markdown
@@ -18,17 +18,18 @@ body:
     attributes:
       label: Which path
       options:
-        - Windows application under Wine (Direct3D 11)
-        - SteamVR / OpenVR game through OpenComposite
-        - Native macOS application (Metal)
-        - metalvrd / headset streaming
-        - Build or tests
+        - Headset, display, sensors, or Touch controllers
+        - Headset Home, Desktop, or calibration
+        - Chrome WebXR or video
+        - SteamVR setup or Windows VR
+        - Install, build, or tests
+        - Native OpenXR runtime or metalvrd
     validations:
       required: true
   - type: input
     id: version
     attributes:
-      label: MetalVR version
+      label: MacRiftVR version
       description: The commit (`git rev-parse --short HEAD`) or the release.
     validations:
       required: true
@@ -48,14 +49,14 @@ body:
   - type: input
     id: headset
     attributes:
-      label: Headset and client
-      description: The headset and how it is connected (the Mac's own display and USB, or streaming); for streaming, the ALVR client version and USB or Wi-Fi.
-      placeholder: Quest 3, ALVR client v20.14.1, Wi-Fi
+      label: Rift connections
+      description: Include the HDMI connection, USB connection, and number of connected Rift Sensors.
+      placeholder: Rift CV1 via built-in HDMI and USB 3, two Rift Sensors
   - type: textarea
     id: logs
     attributes:
       label: Logs
       description: |
-        `metalvrd --verbose` output, and the application's output with `METALVR_LOG=1`. For the ALVR driver also `session_log.txt` from its config directory; for an OpenVR game also `opencomposite.log`.
+        Copy the relevant output from MacRiftVR’s Diagnostics panel. For OpenXR applications, include output with `METALVR_LOG=1`. For OpenVR games, include `opencomposite.log` if available.
         Remove personal paths and names first.
       render: text

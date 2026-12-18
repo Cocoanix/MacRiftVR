@@ -6,7 +6,9 @@
 
 <!-- Tick what you ran and note the results. A test that could not be run is worth saying too. -->
 
-- [ ] Built for macOS and for Windows (`build/native`, `build/win64`)
+- [ ] `npm run package` for macOS app or packaging changes
+- [ ] `npm run test:web` for Chrome WebXR or video changes
+- [ ] Built the native and Windows runtime targets for shared runtime changes
 - [ ] `scripts/test-native.sh` and `scripts/test-failures.sh`
 - [ ] `scripts/test-wine.sh`, for changes to the runtime, the protocol or the server (say which Wine and Mullion)
 - [ ] `scripts/test-openvr.sh`, for changes that OpenVR games reach through OpenComposite

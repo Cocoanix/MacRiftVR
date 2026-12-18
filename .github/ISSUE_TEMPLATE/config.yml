@@ -2,7 +2,7 @@ blank_issues_enabled: false
 contact_links:
   - name: Mullion (Direct3D to Metal)
     url: https://github.com/dttdrv/mullion/issues
-    about: A game that renders wrong or crashes without VR is a Mullion or Wine matter, not MetalVR's.
+    about: Report rendering bugs or crashes that also occur outside VR.
   - name: MetalSharp-Wine
     url: https://github.com/metalsharp/MetalSharp-Wine/issues
     about: Problems with Wine itself, its installation, or launching games.

@@ -1,18 +1,14 @@
-# Contributing to MetalVR
+# Contributing to MacRiftVR
 
-Thanks for helping. MetalVR is an OpenXR runtime for Apple silicon Macs and the server that streams its frames
-to a headset; the [README](README.md) says what it does and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) how it
-is built and what is missing.
+MacRiftVR is an Oculus Rift CV1 app for Apple silicon Macs, built on [MetalVR](https://github.com/metalsharp/MetalVR).
+See the [README](README.md) for the app build and [architecture notes](docs/ARCHITECTURE.md) for the upstream runtime and server.
 
 ## Before you start
 
 - **A game that does not work, or does**: open a *Game report*. It asks for the game, the Wine and Mullion
   versions, the headset and the logs. If the game is broken without VR too, it is a Mullion or Wine matter.
-- **A headset MetalVR has not met yet**: follow its guide in [docs/headsets](docs/headsets/README.md) and open a
-  *Bug report* saying how far it got, with the server's log (`metalvrd --verbose`). Each guide lists what is still
-  unknown about that headset, which is what such a report answers.
-- **Bugs**: open a *Bug report* with the commit you built, the Mac and macOS version, and the output of
-  `metalvrd --verbose` and of the application with `METALVR_LOG=1`.
+- **Bugs**: open a *Bug report* with the MacRiftVR version, the Mac and macOS version, and the relevant output from **Diagnostics**.
+- **Other headsets**: consult the [upstream MetalVR headset guides](docs/headsets/README.md).
 - **Security issues**: never in a public issue. See [SECURITY.md](SECURITY.md).
 - **Larger changes** (a new graphics binding, a protocol change, a new headset driver, a new bundled
   component): open an issue first, so the approach is agreed before the work.
@@ -26,6 +22,7 @@ is built and what is missing.
 
 | Change | Where |
 |---|---|
+| macOS app, Chrome bridge, and setup UI | `app/` |
 | OpenXR behaviour: sessions, spaces, the frame loop, actions | `runtime/` (shared by the Windows DLL and the macOS dylib) |
 | How images reach the server | `runtime/backend_d3d11.cpp`, `runtime/backend_metal.mm`, `daemon/shared_texture.mm` |
 | What the runtime and the server say to each other | `protocol/metalvr_protocol.h`, and both sides in the same change |
@@ -35,7 +32,7 @@ is built and what is missing.
 
 ## Building and testing
 
-[docs/BUILDING.md](docs/BUILDING.md) has the steps:
+For MacRiftVR app and Chrome changes, use `npm run package` and `npm run test:web`. The [upstream build guide](docs/BUILDING.md) covers the standalone runtime and server.
 
 ```sh
 scripts/fetch-deps.sh
@@ -45,7 +42,7 @@ cmake -S . -B build/win64 -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-x86_64.cma
 
 Before opening a pull request:
 
-- Build both targets.
+- Build both targets when changing the shared runtime.
 - Run the tests for what you changed. `scripts/test-all.sh` runs everything a Mac with a Wine and Mullion can;
   `scripts/test-native.sh` and `scripts/test-failures.sh` need neither.
 - A change to the ALVR driver, encoding, timing or input is only proven on a headset. Say which headset and

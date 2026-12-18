@@ -1,5 +1,5 @@
 name: Feature request
-description: Something MetalVR does not do yet.
+description: Suggest an improvement to MacRiftVR.
 labels: [enhancement]
 body:
   - type: markdown
@@ -10,7 +10,7 @@ body:
     id: what
     attributes:
       label: What is missing
-      description: The OpenXR extension, layer type, graphics API, headset feature or behaviour, and what needs it (a game, an engine, a headset).
+      description: Describe the feature and where you would use it.
     validations:
       required: true
   - type: textarea

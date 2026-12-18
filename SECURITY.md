@@ -12,7 +12,7 @@ issue, pull request or discussion for a vulnerability.
 
 Include what you can of:
 
-- the MetalVR commit you built (`git rev-parse --short HEAD`), and whether
+- the MacRiftVR version or commit you built (`git rev-parse --short HEAD`), and whether
   `metalvrd` was built with the ALVR driver;
 - the macOS version and Mac model, and for the Wine path the Wine and Mullion
   versions;
@@ -23,9 +23,7 @@ Include what you can of:
 Do not send passwords, private keys, personal data, whole Wine prefixes or
 large archives.
 
-You will get a reply within 7 days. Once the report is confirmed, a fix is
-prepared privately and released, and the advisory is published with credit to
-you unless you would rather stay anonymous.
+Once the report is confirmed, the maintainers prepare the fix privately and credit you in the published advisory if you choose to be named.
 
 ## Scope
 

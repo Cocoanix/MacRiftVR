@@ -1,5 +1,5 @@
 name: Game report
-description: How a VR game runs on MetalVR, working or not.
+description: Share how a VR game runs on MacRiftVR.
 labels: [game]
 body:
   - type: markdown
@@ -51,7 +51,7 @@ body:
   - type: input
     id: version
     attributes:
-      label: MetalVR version
+      label: MacRiftVR version
       description: The commit (`git rev-parse --short HEAD`) or the release.
     validations:
       required: true
@@ -73,8 +73,8 @@ body:
   - type: input
     id: headset
     attributes:
-      label: Headset and client
-      placeholder: Quest 3, ALVR client v20.14.1, Wi-Fi
+      label: Rift connections
+      placeholder: Rift CV1 via built-in HDMI and USB 3, two Rift Sensors
     validations:
       required: true
   - type: textarea
